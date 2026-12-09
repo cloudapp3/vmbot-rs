@@ -1,0 +1,22 @@
+[Unit]
+Description=vmbot-rs - Zero-Captcha Rust Telegram Group Anti-Ad Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vmbot
+Group=vmbot
+EnvironmentFile=/etc/vmbot/vmbot.env
+StateDirectory=vmbot
+ExecStart=/usr/local/bin/vmbot-rs
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=48M
+
+[Install]
+WantedBy=multi-user.target
