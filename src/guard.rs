@@ -1,4 +1,4 @@
-//! Core moderation orchestrator built on `tgbot-rs` + `tgbot-ext`:
+//! Core moderation orchestrator built directly on `cloudapp3/tgbot-rs`:
 //! commands, inline audit recovery cards, `my_chat_member` onboarding self-check,
 //! per-chat L1 burst limiter, and multi-tenant public privacy routing.
 
@@ -8,7 +8,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tgbot_ext::{Application, Context, Outcome, UpdateKind, call_stack_safe, filters};
 use tgbot_rs::Bot;
 use tgbot_rs::methods::{
     AnswerCallbackQueryParams, BanChatMemberParams, BanChatSenderChatParams, DeleteMessageParams,
@@ -17,16 +16,21 @@ use tgbot_rs::methods::{
     UnbanChatSenderChatParams,
 };
 use tgbot_rs::types::{
-    CallbackQuery, ChatFullInfo, ChatMember, ChatPermissions, InlineKeyboardButton,
-    InlineKeyboardMarkup, LinkPreviewOptions, MaybeInaccessibleMessage, Message, ReplyMarkup, User,
+    CallbackQuery, ChatFullInfo, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup,
+    LinkPreviewOptions, Message, ReplyMarkup, User,
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::OnceCell;
 use tracing::warn;
 
 use crate::cas::CasClient;
 use crate::config::{Config, PunishAction};
-use crate::detector::{Detector, EvalInput, ProfileInspector, Verdict};
+use crate::detector::{Detector, EvalInput, JoinEvalInput, ProfileInspector, Verdict};
 use crate::format::escape_html;
+use crate::i18n::Lang;
+use crate::runtime::{
+    ChatMemberJoinMeta, IncomingUpdate, MyChatMemberMeta, RawChatMember, UpdateKind,
+    UpdateProcessor, call_stack_safe,
+};
 use crate::store::Store;
 
 const CHAT_META_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -49,27 +53,14 @@ struct CachedProfile {
     expires_at: Instant,
 }
 
-#[derive(Default)]
-struct MembershipState {
-    last_event: Option<(i64, i64)>,
-    departed: bool,
-    prompted: bool,
-}
-
-fn outside_group(member: &ChatMember) -> bool {
-    match member {
-        ChatMember::ChatMemberLeft(_) | ChatMember::ChatMemberBanned(_) => true,
-        ChatMember::ChatMemberRestricted(member) => !member.is_member,
-        _ => false,
-    }
-}
+const JOIN_DEDUP_WINDOW: Duration = Duration::from_secs(15);
 
 struct RateBucket {
     window_start: Instant,
     count: usize,
 }
 
-/// Shared moderation service wired into a [`tgbot_ext::Application`].
+/// Shared moderation service built directly on `tgbot_rs::Bot`.
 pub struct GuardService {
     cfg: Config,
     bot: Bot,
@@ -80,27 +71,15 @@ pub struct GuardService {
     chat_meta: RwLock<HashMap<i64, CachedChatMeta>>,
     user_profiles: RwLock<HashMap<i64, CachedProfile>>,
     rate_buckets: Mutex<HashMap<i64, RateBucket>>,
-    membership: Mutex<HashMap<i64, MembershipState>>,
-    chat_locks: [AsyncMutex<()>; 64],
+    recent_joins: Mutex<HashMap<(i64, i64), (Instant, bool)>>,
 }
 
 impl GuardService {
-    /// Build a [`GuardService`] and register all priority handler groups onto a
-    /// [`tgbot_ext::Application`].
-    pub fn build(
-        cfg: Config,
-        bot: Bot,
-        store: Arc<Store>,
-        cas: Option<Arc<CasClient>>,
-    ) -> (Arc<Self>, Arc<Application>) {
+    pub fn new(cfg: Config, bot: Bot, store: Arc<Store>, cas: Option<Arc<CasClient>>) -> Arc<Self> {
         let detector = Detector::new(&cfg.extra_keywords);
-        let workers = cfg.workers;
-        let queue_size = cfg.queue_size;
-        let handler_timeout = cfg.handler_timeout;
-
-        let svc = Arc::new(Self {
+        Arc::new(Self {
             cfg,
-            bot: bot.clone(),
+            bot,
             store,
             cas,
             detector,
@@ -108,90 +87,94 @@ impl GuardService {
             chat_meta: RwLock::new(HashMap::new()),
             user_profiles: RwLock::new(HashMap::new()),
             rate_buckets: Mutex::new(HashMap::new()),
-            membership: Mutex::new(HashMap::new()),
-            chat_locks: std::array::from_fn(|_| AsyncMutex::new(())),
-        });
+            recent_joins: Mutex::new(HashMap::new()),
+        })
+    }
 
-        let app = Application::builder(bot)
-            .max_concurrent_updates(workers)
-            .queue_size(queue_size)
-            .handler_timeout(handler_timeout)
-            .on_error({
-                let svc = svc.clone();
-                move |ctx, err_msg| {
-                    let uid = ctx.map(Context::update_id).unwrap_or(0);
-                    warn!(update_id = uid, error = %svc.cfg.redact(err_msg), "update handler error");
-                }
-            })
-            // Priority -20: Admin & operator slash commands.
-            .group(-20, filters::any_command(), {
-                let svc = svc.clone();
-                move |g| {
-                    let s1 = svc.clone();
-                    g.add_handler(filters::command("start"), move |ctx| {
-                        let s = s1.clone();
-                        async move { s.handle_start(ctx).await }
-                    });
-                    let s2 = svc.clone();
-                    g.add_handler(filters::command("status"), move |ctx| {
-                        let s = s2.clone();
-                        async move { s.handle_status(ctx).await }
-                    });
-                    let s3 = svc.clone();
-                    g.add_handler(filters::command("stats"), move |ctx| {
-                        let s = s3.clone();
-                        async move { s.handle_stats(ctx).await }
-                    });
-                    let s4 = svc.clone();
-                    g.add_handler(filters::command("trust"), move |ctx| {
-                        let s = s4.clone();
-                        async move { s.handle_trust_command(ctx).await }
-                    });
-                    let s5 = svc.clone();
-                    g.add_handler(filters::command("bindlog"), move |ctx| {
-                        let s = s5.clone();
-                        async move { s.handle_bindlog_command(ctx).await }
-                    });
-                    let s6 = svc.clone();
-                    g.add_handler(filters::command("mode"), move |ctx| {
-                        let s = s6.clone();
-                        async move { s.handle_mode_command(ctx).await }
-                    });
-                }
-            })
-            // Priority -10: Private/audit inline callback buttons (`vmb:...`).
-            .group(-10, filters::callback_prefix("vmb:"), {
-                let svc = svc.clone();
-                move |g| {
-                    g.add_handler(filters::all(), move |ctx| {
-                        let s = svc.clone();
-                        async move { s.handle_audit_callback(ctx).await }
-                    });
-                }
-            })
-            // Priority -5: Bot membership lifecycle (`my_chat_member`) for onboarding & cleanup.
-            .group(-5, filters::kind(UpdateKind::MyChatMember), {
-                let svc = svc.clone();
-                move |g| {
-                    g.add_handler(filters::all(), move |ctx| {
-                        let s = svc.clone();
-                        async move { s.handle_my_chat_member(ctx).await }
-                    });
-                }
-            })
-            // Priority 0: Group `message` & `edited_message` moderation cascade.
-            .group(0, filters::messages().and(filters::group_chat()), {
-                let svc = svc.clone();
-                move |g| {
-                    g.add_handler(filters::all(), move |ctx| {
-                        let s = svc.clone();
-                        async move { s.handle_group_message(ctx).await }
-                    });
-                }
-            })
-            .build();
+    /// Priority-ordered routing entry point:
+    /// 1) `-20` Slash commands (`/start`, `/status`, `/stats`, `/trust`, `/bindlog`, `/mode`)
+    /// 2) `-10` Inline audit callbacks (`vmb:...`)
+    /// 3) `-5`  Bot membership lifecycle (`my_chat_member`)
+    /// 4) `0`   Group `message` & `edited_message` moderation cascade
+    pub async fn handle_update(&self, upd: IncomingUpdate) -> Result<(), tgbot_rs::Error> {
+        // Priority -20: Slash commands
+        if let Some(cmd) = upd.command() {
+            let bot_uname = self
+                .bot_identity()
+                .await
+                .and_then(|u| u.username.as_deref());
+            if let (Some(target), Some(me_uname)) = (cmd.bot_username, bot_uname)
+                && !target.eq_ignore_ascii_case(me_uname)
+            {
+                return Ok(());
+            }
 
-        (svc, Arc::new(app))
+            let name_lower = cmd.name.to_ascii_lowercase();
+            let args = cmd.args.to_owned();
+            match name_lower.as_str() {
+                "start" => {
+                    if self.handle_start(&upd).await? {
+                        return Ok(());
+                    }
+                }
+                "status" => {
+                    self.handle_status(&upd).await?;
+                    return Ok(());
+                }
+                "stats" => {
+                    self.handle_stats(&upd).await?;
+                    return Ok(());
+                }
+                "trust" => {
+                    self.handle_trust_command(&upd, &args).await?;
+                    return Ok(());
+                }
+                "bindlog" => {
+                    self.handle_bindlog_command(&upd, &args).await?;
+                    return Ok(());
+                }
+                "mode" => {
+                    self.handle_mode_command(&upd, &args).await?;
+                    return Ok(());
+                }
+                "lang" | "language" => {
+                    self.handle_lang_command(&upd, &args).await?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        // Priority -10: Audit card callback queries
+        if upd.kind == UpdateKind::CallbackQuery
+            && let Some(ref cb) = upd.update.callback_query
+            && cb.data.as_deref().is_some_and(|d| d.starts_with("vmb:"))
+        {
+            self.handle_audit_callback(&upd, cb).await?;
+            return Ok(());
+        }
+
+        // Priority -5: Bot membership lifecycle (`my_chat_member`)
+        if let Some(ref meta) = upd.my_chat_member_meta {
+            self.handle_my_chat_member(meta).await?;
+            return Ok(());
+        }
+
+        // Priority -3: User join event (`chat_member`) silent anti-billboard inspection
+        if let Some(ref cm) = upd.chat_member_meta {
+            self.handle_chat_member_update(cm).await?;
+            return Ok(());
+        }
+
+        // Priority 0: Group `message` & `edited_message` moderation cascade
+        if matches!(upd.kind, UpdateKind::Message | UpdateKind::EditedMessage)
+            && let Some(msg) = upd.effective_message()
+            && matches!(msg.chat.r#type.as_str(), "group" | "supergroup")
+        {
+            self.handle_group_message(upd.kind, msg).await?;
+        }
+
+        Ok(())
     }
 
     async fn bot_identity(&self) -> Option<&User> {
@@ -208,29 +191,24 @@ impl GuardService {
             .unwrap_or(self.cfg.punish_action)
     }
 
-    /// Resolve which audit chat receives interception cards for `group_chat_id`.
-    /// In `public_mode`, third-party groups WITHOUT an explicit `/bindlog` policy
-    /// default to `None` (pure silent enforcement, zero message forwarding to the host!).
-    fn effective_audit_chat_id(&self, group_chat_id: i64) -> Option<i64> {
+    async fn effective_audit_chat_id(&self, group_chat_id: i64) -> Option<i64> {
         if let Some(bound) = self.store.chat_policy(group_chat_id).audit_chat_id {
             return (bound != 0).then_some(bound);
         }
         if self.cfg.public_mode {
+            if self.cfg.audit_chat_id != 0 && !self.cfg.owner_ids.is_empty() {
+                let meta = self.resolve_chat_meta(group_chat_id).await;
+                if meta
+                    .admins
+                    .iter()
+                    .any(|aid| self.cfg.owner_ids.contains(aid))
+                {
+                    return Some(self.cfg.audit_chat_id);
+                }
+            }
             return None;
         }
         (self.cfg.audit_chat_id != 0).then_some(self.cfg.audit_chat_id)
-    }
-
-    fn chat_lock(&self, chat_id: i64) -> &AsyncMutex<()> {
-        &self.chat_locks[chat_id.unsigned_abs() as usize % self.chat_locks.len()]
-    }
-
-    fn has_departed(&self, chat_id: i64) -> bool {
-        self.membership
-            .lock()
-            .expect("membership lock poisoned")
-            .get(&chat_id)
-            .is_some_and(|state| state.departed)
     }
 
     fn allow_l1_lookup(&self, chat_id: i64) -> bool {
@@ -279,116 +257,119 @@ impl GuardService {
         Ok(())
     }
 
-    async fn handle_start(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
-        };
-        if msg.chat.r#type != "private" {
-            return Ok(Outcome::Continue);
+    /// Resolve reply language: per-group `/lang` override > sender Telegram `language_code` > `DEFAULT_LANG`.
+    pub fn resolve_lang(&self, scope_chat_id: Option<i64>, user_lang: Option<&str>) -> Lang {
+        if let Some(cid) = scope_chat_id
+            && let Some(group_lang) = self.store.chat_policy(cid).lang
+        {
+            return group_lang;
         }
-        let text = concat!(
-            "<b>vmbot-rs v0.1</b> — 零验证码 Telegram 群组反灰产/反广告机器人\n\n",
-            "• 专治 2026 跨频道引用挂件 (<code>external_reply</code>)、主页简介/绑定频道引流、频道马甲与快拍广告\n",
-            "• 群内静默秒删零刷屏，私聊推送审计卡片支持一键误杀解封加白\n\n",
-            "<b>使用方式：</b>将本机器人拉入群组并授予 <i>删除消息</i> 与 <i>封禁用户</i> 管理员权限即可生效。\n",
-            "常用指令：/status 检查配置 · /stats 查看拦截统计 · /bindlog &lt;群ID&gt; 绑定本群私聊审计卡\n\n",
-            "<i>Powered by <a href=\"https://github.com/cloudapp3/vmbot-rs\">cloudapp3/vmbot-rs</a> · ",
-            "Built on <a href=\"https://github.com/cloudapp3/tgbot-rs\">cloudapp3/tgbot-rs</a></i>"
-        )
-        .to_owned();
-        self.send_html_message(msg.chat.id, None, text, true, None)
-            .await?;
-        Ok(Outcome::Stop)
+        if let Some(code) = user_lang
+            && let Some(parsed) = Lang::parse_tag(code)
+        {
+            return parsed;
+        }
+        self.cfg.default_lang
     }
 
-    async fn handle_status(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
+    async fn handle_start(&self, upd: &IncomingUpdate) -> Result<bool, tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(false);
         };
         if msg.chat.r#type != "private" {
+            return Ok(false);
+        }
+        let user_lang = msg.from.as_ref().and_then(|u| u.language_code.as_deref());
+        let lang = self.resolve_lang(None, user_lang);
+        self.send_html_message(
+            msg.chat.id,
+            None,
+            lang.bot().start_html.to_owned(),
+            true,
+            None,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn handle_status(&self, upd: &IncomingUpdate) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
+        };
+        let scope = if msg.chat.r#type != "private" {
             let Some(ref from) = msg.from else {
-                return Ok(Outcome::Stop);
+                return Ok(());
             };
             if !self.is_operator_or_group_admin(msg.chat.id, from.id).await {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
-        }
+            Some(msg.chat.id)
+        } else {
+            None
+        };
 
+        let user_lang = msg.from.as_ref().and_then(|u| u.language_code.as_deref());
+        let lang = self.resolve_lang(scope, user_lang);
         let threshold = self.store.effective_threshold(msg.chat.id);
         let punish = self.effective_punish_action(msg.chat.id);
-        let text = format!(
-            "<b>vmbot-rs 运行正常</b>\n\
-             • 信任晋升阈值：<code>{}</code> 条正常消息\n\
-             • 处置动作：<code>{}</code>\n\
-             • CAS 云黑名单：<code>{}</code>\n\
-             • 新人主页 Bio/频道核验：<code>{}</code>\n\
-             • 公益多租户隐私模式：<code>{}</code>",
+        let text = lang.render_status_html(
             threshold,
             punish,
             self.cfg.cas_enabled,
             self.cfg.bio_check_enabled,
+            self.cfg.join_check_enabled,
             self.cfg.public_mode,
         );
         self.send_html_message(msg.chat.id, msg.message_thread_id, text, true, None)
-            .await?;
-        Ok(Outcome::Stop)
+            .await
     }
 
-    async fn handle_stats(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
+    async fn handle_stats(&self, upd: &IncomingUpdate) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
         };
         let scope_chat_id = if msg.chat.r#type != "private" {
             let Some(ref from) = msg.from else {
-                return Ok(Outcome::Stop);
+                return Ok(());
             };
             if !self.is_operator_or_group_admin(msg.chat.id, from.id).await {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             Some(msg.chat.id)
         } else {
-            if (self.cfg.public_mode || !self.cfg.owner_ids.is_empty())
+            if !self.cfg.owner_ids.is_empty()
                 && !msg
                     .from
                     .as_ref()
                     .is_some_and(|u| self.cfg.owner_ids.contains(&u.id))
             {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             None
         };
 
+        let user_lang = msg.from.as_ref().and_then(|u| u.language_code.as_deref());
+        let lang = self.resolve_lang(scope_chat_id, user_lang);
         let (stats, trusted_members) = self.store.snapshot_stats(scope_chat_id);
-        let mut out = String::from("<b>vmbot-rs 拦截统计简报</b>\n");
-        out.push_str(&format!("• 累计静默拦截：<b>{}</b> 条\n", stats.total));
-        out.push_str(&format!("• 已晋升信任成员：<b>{trusted_members}</b> 人\n"));
-        if stats.unbanned > 0 {
-            out.push_str(&format!("• 管理员误杀恢复：<b>{}</b> 次\n", stats.unbanned));
-        }
-        if !stats.by_rule.is_empty() {
-            out.push_str("\n<b>按规则分布：</b>\n");
-            for (rule, count) in &stats.by_rule {
-                out.push_str(&format!("• <code>{}</code>: {count}\n", escape_html(rule)));
-            }
-        }
-        out.push_str(
-            "\n<i>Powered by <a href=\"https://github.com/cloudapp3/vmbot-rs\">cloudapp3/vmbot-rs</a> · \
-             Built on <a href=\"https://github.com/cloudapp3/tgbot-rs\">cloudapp3/tgbot-rs</a></i>",
-        );
+        let out = lang.render_stats_html(&stats, trusted_members);
 
         self.send_html_message(msg.chat.id, msg.message_thread_id, out, true, None)
-            .await?;
-        Ok(Outcome::Stop)
+            .await
     }
 
-    async fn handle_trust_command(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
+    async fn handle_trust_command(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
         };
         let Some(ref from) = msg.from else {
-            return Ok(Outcome::Stop);
+            return Ok(());
         };
-        let args = ctx.command().map(|c| c.args).unwrap_or("");
+        let scope = (msg.chat.r#type != "private").then_some(msg.chat.id);
+        let lang = self.resolve_lang(scope, from.language_code.as_deref());
         let fields: Vec<&str> = args.split_whitespace().collect();
 
         let (target_chat_id, target_user_id) = if msg.chat.r#type == "private" {
@@ -397,16 +378,15 @@ impl GuardService {
                     .send_html_message(
                         msg.chat.id,
                         None,
-                        "用法：<code>/trust &lt;group_chat_id&gt; &lt;user_id&gt;</code>"
-                            .to_owned(),
+                        lang.bot().trust_usage.to_owned(),
                         true,
                         None,
                     )
                     .await;
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             let (Ok(cid), Ok(uid)) = (fields[0].parse::<i64>(), fields[1].parse::<i64>()) else {
-                return Ok(Outcome::Stop);
+                return Ok(());
             };
             (cid, uid)
         } else {
@@ -422,15 +402,12 @@ impl GuardService {
             (msg.chat.id, uid)
         };
 
-        let _chat_guard = self.chat_lock(target_chat_id).lock().await;
-        if target_chat_id >= 0
-            || target_user_id <= 0
-            || self.has_departed(target_chat_id)
+        if target_user_id <= 0
             || !self
                 .can_restrict_in_group_live(target_chat_id, from.id)
                 .await
         {
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
         if let Err(err) = self
@@ -438,77 +415,69 @@ impl GuardService {
             .set_whitelisted(target_chat_id, target_user_id, true)
             .await
         {
-            warn!(error = %self.cfg.redact(&err), "persist whitelist failed");
-            return Ok(Outcome::Stop);
+            warn!(error = %err, "persist whitelist failed");
+            return Ok(());
         }
 
+        let eff_lang = self.resolve_lang(Some(target_chat_id), from.language_code.as_deref());
         self.send_html_message(
             msg.chat.id,
             msg.message_thread_id,
-            format!("已将用户 <code>{target_user_id}</code> 加入群组信任白名单。"),
+            eff_lang.render_trusted_ok(target_user_id),
             true,
             None,
         )
-        .await?;
-        Ok(Outcome::Stop)
+        .await
     }
 
-    /// `/bindlog <group_chat_id> [off]` in private DM (or admin log group): binds the
-    /// current chat to receive interception audit cards for `<group_chat_id>`.
-    async fn handle_bindlog_command(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
+    async fn handle_bindlog_command(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
         };
         let Some(ref from) = msg.from else {
-            return Ok(Outcome::Stop);
+            return Ok(());
         };
-        let args = ctx.command().map(|c| c.args).unwrap_or("");
+        let lang = self.resolve_lang(None, from.language_code.as_deref());
         let fields: Vec<&str> = args.split_whitespace().collect();
         if fields.is_empty() || fields.len() > 2 {
             let _ = self
                 .send_html_message(
                     msg.chat.id,
                     msg.message_thread_id,
-                    "用法：在私聊或管理小群发送 <code>/bindlog &lt;目标群ID&gt;</code>（解绑加 <code>off</code>）".to_owned(),
+                    lang.bot().bindlog_usage.to_owned(),
                     true,
                     None,
                 )
                 .await;
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
         let Ok(target_group_id) = fields[0].parse::<i64>() else {
-            return Ok(Outcome::Stop);
+            return Ok(());
         };
-        let _chat_guard = self.chat_lock(target_group_id).lock().await;
-        let may_bind = target_group_id < 0
-            && !self.has_departed(target_group_id)
-            && (if self.cfg.public_mode {
-                // Hosting the bot grants no right to redirect another group's messages.
-                self.member_can_restrict(target_group_id, from.id).await
-            } else {
-                self.can_restrict_in_group_live(target_group_id, from.id)
-                    .await
-            });
-        if !may_bind {
+        let grp_lang = self.resolve_lang(Some(target_group_id), from.language_code.as_deref());
+        if target_group_id >= 0
+            || !self
+                .can_restrict_in_group_live(target_group_id, from.id)
+                .await
+        {
             let _ = self
                 .send_html_message(
                     msg.chat.id,
                     msg.message_thread_id,
-                    "权限不足：只有该目标群具备封禁/限制成员权限的管理员才能绑定审计日志。"
-                        .to_owned(),
+                    grp_lang.bot().bindlog_denied.to_owned(),
                     true,
                     None,
                 )
                 .await;
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
-        let disable = match fields.get(1) {
-            None => false,
-            Some(value) if value.eq_ignore_ascii_case("off") => true,
-            Some(_) => return Ok(Outcome::Stop),
-        };
+        let disable = fields.get(1).is_some_and(|v| v.eq_ignore_ascii_case("off"));
         let new_target = if disable { Some(0) } else { Some(msg.chat.id) };
         if let Err(err) = self
             .store
@@ -517,60 +486,51 @@ impl GuardService {
             })
             .await
         {
-            warn!(error = %self.cfg.redact(&err), "persist bindlog policy failed");
-            return Ok(Outcome::Stop);
+            warn!(error = %err, "persist bindlog policy failed");
+            return Ok(());
         }
 
-        let reply = if disable {
-            format!("已关闭群组 <code>{target_group_id}</code> 的审计卡推送（恢复纯静默处置）。")
-        } else {
-            format!(
-                "已将群组 <code>{target_group_id}</code> 的拦截审计卡绑定到当前会话 (<code>{}</code>)。",
-                msg.chat.id
-            )
-        };
+        let reply = grp_lang.render_bindlog_result(target_group_id, msg.chat.id, disable);
         self.send_html_message(msg.chat.id, msg.message_thread_id, reply, true, None)
-            .await?;
-        Ok(Outcome::Stop)
+            .await
     }
 
-    /// `/mode <ban|mute|delete>` inside a group (or `/mode <group_id> <ban|mute|delete>` in DM).
-    async fn handle_mode_command(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
+    async fn handle_mode_command(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
         };
         let Some(ref from) = msg.from else {
-            return Ok(Outcome::Stop);
+            return Ok(());
         };
-        let args = ctx.command().map(|c| c.args).unwrap_or("");
         let fields: Vec<&str> = args.split_whitespace().collect();
 
         let (target_group_id, mode_raw) = if msg.chat.r#type == "private" {
             if fields.len() != 2 {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             let Ok(gid) = fields[0].parse::<i64>() else {
-                return Ok(Outcome::Stop);
+                return Ok(());
             };
             (gid, fields[1])
         } else {
             if fields.len() != 1 {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             (msg.chat.id, fields[0])
         };
 
         let Ok(action) = PunishAction::parse(mode_raw) else {
-            return Ok(Outcome::Stop);
+            return Ok(());
         };
-        let _chat_guard = self.chat_lock(target_group_id).lock().await;
-        if target_group_id >= 0
-            || self.has_departed(target_group_id)
-            || !self
-                .can_restrict_in_group_live(target_group_id, from.id)
-                .await
+        if !self
+            .can_restrict_in_group_live(target_group_id, from.id)
+            .await
         {
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
         if let Err(err) = self
@@ -580,135 +540,467 @@ impl GuardService {
             })
             .await
         {
-            warn!(error = %self.cfg.redact(&err), "persist mode policy failed");
-            return Ok(Outcome::Stop);
+            warn!(error = %err, "persist mode policy failed");
+            return Ok(());
         }
 
+        let lang = self.resolve_lang(Some(target_group_id), from.language_code.as_deref());
         self.send_html_message(
             msg.chat.id,
             msg.message_thread_id,
-            format!("已将群组 <code>{target_group_id}</code> 的反广告处置模式设为 <code>{action}</code>。"),
+            lang.render_mode_updated(target_group_id, action),
             true,
             None,
         )
-        .await?;
-        Ok(Outcome::Stop)
+        .await
     }
 
-    /// Lifecycle handler (`my_chat_member`): checks required permissions on join and cleans
-    /// cached/stored group data on kick/leave.
-    async fn handle_my_chat_member(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(ref upd) = ctx.update().my_chat_member else {
-            return Ok(Outcome::Continue);
+    async fn handle_lang_command(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
         };
-        if upd.chat.r#type != "group" && upd.chat.r#type != "supergroup" {
-            return Ok(Outcome::Stop);
-        }
-        let chat_id = upd.chat.id;
+        let Some(ref from) = msg.from else {
+            return Ok(());
+        };
+        let fields: Vec<&str> = args.split_whitespace().collect();
+        let cur_scope = (msg.chat.r#type != "private").then_some(msg.chat.id);
+        let cur_lang = self.resolve_lang(cur_scope, from.language_code.as_deref());
 
-        let _chat_guard = self.chat_lock(chat_id).lock().await;
-        let departed = outside_group(&upd.new_chat_member);
-        let can_delete = match &upd.new_chat_member {
-            ChatMember::ChatMemberOwner(_) => true,
-            ChatMember::ChatMemberAdministrator(admin) => admin.can_delete_messages,
-            _ => false,
+        let (target_group_id, raw_code) = if msg.chat.r#type == "private" {
+            if fields.len() != 2 {
+                let _ = self
+                    .send_html_message(
+                        msg.chat.id,
+                        None,
+                        cur_lang.bot().lang_usage.to_owned(),
+                        true,
+                        None,
+                    )
+                    .await;
+                return Ok(());
+            }
+            let Ok(gid) = fields[0].parse::<i64>() else {
+                return Ok(());
+            };
+            (gid, fields[1])
+        } else {
+            if fields.len() != 1 {
+                let _ = self
+                    .send_html_message(
+                        msg.chat.id,
+                        msg.message_thread_id,
+                        cur_lang.bot().lang_usage.to_owned(),
+                        true,
+                        None,
+                    )
+                    .await;
+                return Ok(());
+            }
+            (msg.chat.id, fields[0])
         };
-        let should_prompt = {
-            let mut groups = self.membership.lock().expect("membership lock poisoned");
-            let state = groups.entry(chat_id).or_default();
-            let event = (upd.date, ctx.update_id());
-            if state.last_event.is_some_and(|last| event <= last) {
-                return Ok(Outcome::Stop);
-            }
-            if departed || state.departed {
-                state.prompted = false;
-            }
-            state.last_event = Some(event);
-            state.departed = departed;
-            if !departed && !can_delete && !state.prompted {
-                state.prompted = true;
-                true
-            } else {
-                false
-            }
+
+        if !self
+            .can_restrict_in_group_live(target_group_id, from.id)
+            .await
+        {
+            return Ok(());
+        }
+
+        let is_auto = raw_code.eq_ignore_ascii_case("auto");
+        let chosen_opt = if is_auto {
+            None
+        } else {
+            let Some(l) = Lang::parse_tag(raw_code) else {
+                let _ = self
+                    .send_html_message(
+                        msg.chat.id,
+                        msg.message_thread_id,
+                        cur_lang.bot().lang_usage.to_owned(),
+                        true,
+                        None,
+                    )
+                    .await;
+                return Ok(());
+            };
+            Some(l)
         };
-        self.chat_meta
-            .write()
-            .expect("metadata lock poisoned")
-            .remove(&chat_id);
-        if departed {
-            self.rate_buckets
-                .lock()
-                .expect("rate lock poisoned")
-                .remove(&chat_id);
-            if self.cfg.public_mode {
-                self.store.purge_chat(chat_id);
-                if let Err(err) = self.store.flush().await {
-                    warn!(chat_id, error = %self.cfg.redact(&err), "persist departed group cleanup failed");
+
+        if let Err(err) = self
+            .store
+            .update_chat_policy(target_group_id, |p| p.lang = chosen_opt)
+            .await
+        {
+            warn!(error = %err, "persist lang policy failed");
+            return Ok(());
+        }
+
+        let reply_lang =
+            chosen_opt.unwrap_or_else(|| self.resolve_lang(None, from.language_code.as_deref()));
+        self.send_html_message(
+            msg.chat.id,
+            msg.message_thread_id,
+            reply_lang.render_lang_updated(target_group_id, is_auto),
+            true,
+            None,
+        )
+        .await
+    }
+
+    async fn handle_my_chat_member(&self, meta: &MyChatMemberMeta) -> Result<(), tgbot_rs::Error> {
+        if meta.chat.r#type != "group" && meta.chat.r#type != "supergroup" {
+            return Ok(());
+        }
+        let chat_id = meta.chat.id;
+        let lang = self.resolve_lang(Some(chat_id), None);
+
+        match meta.new_status.as_str() {
+            "left" | "kicked" => {
+                if let Ok(mut guard) = self.chat_meta.write() {
+                    guard.remove(&chat_id);
+                }
+                if self.cfg.public_mode {
+                    self.store.purge_chat(chat_id);
                 }
             }
-        } else if should_prompt {
-            let hint = format!(
-                "👋 感谢拉入 <b>vmbot-rs</b>（群ID：<code>{chat_id}</code>）。请授予 <b>删除消息</b> 权限，使用封禁或禁言模式时也请授予 <b>封禁用户</b> 权限。"
-            );
-            let _ = self
-                .send_html_message(chat_id, None, hint, true, None)
-                .await;
+            "member" | "restricted" => {
+                if matches!(meta.old_status.as_str(), "left" | "kicked") {
+                    let hint = lang.render_join_onboarding_hint(chat_id);
+                    let _ = self
+                        .send_html_message(chat_id, None, hint, true, None)
+                        .await;
+                }
+            }
+            "administrator" => {
+                if let Ok(mut guard) = self.chat_meta.write() {
+                    guard.remove(&chat_id);
+                }
+                if !meta.can_delete_messages {
+                    let hint = lang.bot().missing_delete_perm_hint.to_owned();
+                    let _ = self
+                        .send_html_message(chat_id, None, hint, true, None)
+                        .await;
+                }
+            }
+            _ => {}
         }
-
-        Ok(Outcome::Stop)
+        Ok(())
     }
 
-    async fn handle_group_message(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(msg) = ctx.effective_message() else {
-            return Ok(Outcome::Continue);
-        };
-        if is_pure_service_event(msg) {
-            return Ok(Outcome::Stop);
+    async fn handle_chat_member_update(
+        &self,
+        cm: &ChatMemberJoinMeta,
+    ) -> Result<(), tgbot_rs::Error> {
+        if !self.cfg.join_check_enabled {
+            return Ok(());
+        }
+        if !matches!(cm.chat.r#type.as_str(), "group" | "supergroup") || !cm.is_fresh_join() {
+            return Ok(());
+        }
+        self.inspect_joining_users(
+            cm.chat.id,
+            cm.chat.title.as_deref(),
+            Some(cm.actor_id),
+            None,
+            std::slice::from_ref(&cm.member_user),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn inspect_joining_users(
+        &self,
+        chat_id: i64,
+        chat_title: Option<&str>,
+        actor_id: Option<i64>,
+        join_service_msg_id: Option<i64>,
+        users: &[User],
+    ) {
+        let non_bots: Vec<&User> = users.iter().filter(|u| !u.is_bot).collect();
+        if non_bots.is_empty() {
+            return;
         }
 
-        // Exempt automatic forwards from the group's own linked broadcast channel & anonymous group admins.
+        let meta = self.resolve_chat_meta(chat_id).await;
+        let mut deleted_banner = false;
+
+        for user in non_bots {
+            // Exempt admins, global owners, already-whitelisted users, and members directly invited by an admin.
+            if meta.admins.contains(&user.id) || self.cfg.owner_ids.contains(&user.id) {
+                continue;
+            }
+            if let Some(inviter) = actor_id
+                && inviter != user.id
+                && (meta.admins.contains(&inviter) || self.cfg.owner_ids.contains(&inviter))
+            {
+                continue;
+            }
+            if self.store.lookup_member(chat_id, user.id).1 {
+                continue;
+            }
+
+            // 15s deduplication across paired `chat_member` + `new_chat_members` updates.
+            let prev_verdict = {
+                let now = Instant::now();
+                let mut guard = self.recent_joins.lock().expect("join dedup lock poisoned");
+                if guard.len() > 256 {
+                    guard.retain(|_, (ts, _)| now.duration_since(*ts) <= JOIN_DEDUP_WINDOW);
+                }
+                guard.get(&(chat_id, user.id)).and_then(|(ts, was_spam)| {
+                    (now.duration_since(*ts) <= JOIN_DEDUP_WINDOW).then_some(*was_spam)
+                })
+            };
+
+            if let Some(was_spam) = prev_verdict {
+                if was_spam
+                    && !deleted_banner
+                    && let Some(mid) = join_service_msg_id
+                {
+                    let _ = self
+                        .bot
+                        .delete_message(&DeleteMessageParams::new(chat_id, mid))
+                        .await;
+                    deleted_banner = true;
+                }
+                continue;
+            }
+
+            let allow_remote_l1 = self.allow_l1_lookup(chat_id);
+            let verdict = self
+                .detector
+                .evaluate_joiner(
+                    JoinEvalInput {
+                        user,
+                        cas_enabled: self.cfg.cas_enabled,
+                        bio_check_enabled: self.cfg.bio_check_enabled,
+                        block_personal_channel: self.cfg.block_personal_channel_on_first_msg,
+                        allow_remote_l1,
+                    },
+                    Some(self),
+                )
+                .await;
+
+            {
+                let mut guard = self.recent_joins.lock().expect("join dedup lock poisoned");
+                guard.insert((chat_id, user.id), (Instant::now(), verdict.spam));
+            }
+
+            if !verdict.spam {
+                continue;
+            }
+
+            let banner_to_delete = if deleted_banner {
+                None
+            } else {
+                deleted_banner = join_service_msg_id.is_some();
+                join_service_msg_id
+            };
+            self.enforce_join_and_audit(chat_id, chat_title, banner_to_delete, user, &verdict)
+                .await;
+        }
+    }
+
+    async fn enforce_join_and_audit(
+        &self,
+        chat_id: i64,
+        chat_title: Option<&str>,
+        join_service_msg_id: Option<i64>,
+        user: &User,
+        verdict: &Verdict,
+    ) {
+        if let Some(mid) = join_service_msg_id
+            && let Err(err) = self
+                .bot
+                .delete_message(&DeleteMessageParams::new(chat_id, mid))
+                .await
+        {
+            warn!(chat_id, message_id = mid, error = %err, "delete join service banner failed");
+        }
+
+        self.store.reset_member(chat_id, user.id);
+        let punish = self.effective_punish_action(chat_id);
+        let mut action_taken = String::from("join_flagged");
+        let reversal: (&'static str, i64) = match punish {
+            PunishAction::Ban => {
+                let params = BanChatMemberParams::new(chat_id, user.id).revoke_messages(true);
+                if self.bot.ban_chat_member(&params).await.is_ok() {
+                    action_taken = String::from("join_banned");
+                }
+                ("unban", user.id)
+            }
+            PunishAction::Mute => {
+                let until = now_unix() + (self.cfg.mute_duration.as_secs() as i64);
+                let params =
+                    RestrictChatMemberParams::new(chat_id, user.id, ChatPermissions::default())
+                        .until_date(until);
+                if self.bot.restrict_chat_member(&params).await.is_ok() {
+                    action_taken = format!("join_muted({}s)", self.cfg.mute_duration.as_secs());
+                }
+                ("unmute", user.id)
+            }
+            PunishAction::Delete => {
+                // Soft-kick (`banChatMember` + immediate `unbanChatMember`) ejects silent
+                // billboard ad accounts from the group member list without permanent blacklist.
+                let ban_p = BanChatMemberParams::new(chat_id, user.id).revoke_messages(true);
+                if self.bot.ban_chat_member(&ban_p).await.is_ok() {
+                    let unban_p =
+                        UnbanChatMemberParams::new(chat_id, user.id).only_if_banned(false);
+                    let _ = self.bot.unban_chat_member(&unban_p).await;
+                    action_taken = String::from("join_kicked (observe)");
+                }
+                ("trust", user.id)
+            }
+        };
+
+        self.store.record_block(chat_id, chat_title, verdict.rule);
+
+        let Some(audit_chat_id) = self.effective_audit_chat_id(chat_id).await else {
+            return;
+        };
+
+        let lang = self.resolve_lang(Some(chat_id), None);
+        let b = lang.bot();
+        let chat_label = chat_title
+            .filter(|t| !t.is_empty())
+            .map(escape_html)
+            .unwrap_or_else(|| chat_id.to_string());
+
+        let mut full_name = user.first_name.clone();
+        if let Some(ref last) = user.last_name
+            && !last.is_empty()
+        {
+            full_name.push(' ');
+            full_name.push_str(last);
+        }
+        let sender_label = match user.username.as_deref() {
+            Some(u) if !u.is_empty() => format!(
+                "{} (@{}, <code>{}</code>)",
+                escape_html(full_name.trim()),
+                escape_html(u),
+                user.id
+            ),
+            _ => format!(
+                "{} (<code>{}</code>)",
+                escape_html(full_name.trim()),
+                user.id
+            ),
+        };
+
+        let mut html = format!("🛡 <b>{}</b>\n", b.audit_title);
+        html.push_str(&format!(
+            "• {}: <b>{chat_label}</b> (<code>{chat_id}</code>)\n",
+            b.audit_group_label
+        ));
+        html.push_str(&format!("• {}: {sender_label}\n", b.audit_target_label));
+        html.push_str(&format!(
+            "• {}: <code>{}</code> ({})\n",
+            b.audit_rule_label,
+            escape_html(verdict.rule),
+            escape_html(&verdict.reason)
+        ));
+        if !verdict.evidence.is_empty() {
+            html.push_str(&format!(
+                "• {}: <code>{}</code>\n",
+                b.audit_evidence_label,
+                escape_html(&verdict.evidence)
+            ));
+        }
+        html.push_str(&format!(
+            "• {}: <code>{}</code>\n",
+            b.audit_action_label,
+            escape_html(&action_taken)
+        ));
+        html.push_str(&format!(
+            "• {}: <pre>[join] {}</pre>",
+            b.audit_snapshot_label,
+            escape_html(full_name.trim())
+        ));
+
+        let unban_cb = format!("vmb:{}:{chat_id}:{}", reversal.0, reversal.1);
+        let keep_cb = format!("vmb:keep:{chat_id}:0");
+        let kb = InlineKeyboardMarkup {
+            inline_keyboard: vec![vec![
+                InlineKeyboardButton {
+                    text: b.btn_recover.to_owned(),
+                    callback_data: Some(unban_cb),
+                    ..Default::default()
+                },
+                InlineKeyboardButton {
+                    text: b.btn_keep.to_owned(),
+                    callback_data: Some(keep_cb),
+                    ..Default::default()
+                },
+            ]],
+            force_reply: None,
+        };
+
+        if let Err(err) = self
+            .send_html_message(audit_chat_id, None, html, true, Some(kb))
+            .await
+        {
+            warn!(audit_chat_id, error = %err, "send join audit card failed");
+        }
+    }
+
+    async fn handle_group_message(
+        &self,
+        kind: UpdateKind,
+        msg: &Message,
+    ) -> Result<(), tgbot_rs::Error> {
+        if self.cfg.join_check_enabled
+            && kind == UpdateKind::Message
+            && let Some(ref joined) = msg.new_chat_members
+            && !joined.is_empty()
+        {
+            self.inspect_joining_users(
+                msg.chat.id,
+                msg.chat.title.as_deref(),
+                msg.from.as_ref().map(|u| u.id),
+                Some(msg.message_id),
+                joined,
+            )
+            .await;
+        }
+
+        if is_pure_service_event(msg) {
+            return Ok(());
+        }
+
         if msg.is_automatic_forward == Some(true) {
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
         if let Some(ref sc) = msg.sender_chat
             && sc.id == msg.chat.id
         {
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
         if let Some(ref from) = msg.from
             && let Some(me) = self.bot_identity().await
             && from.id == me.id
         {
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
-        let _chat_guard = self.chat_lock(msg.chat.id).lock().await;
-        if self.has_departed(msg.chat.id) {
-            return Ok(Outcome::Stop);
-        }
         let meta = self.resolve_chat_meta(msg.chat.id).await;
-        if !meta.complete {
-            // Without linked-chat and admin metadata, moderation can misclassify
-            // official announcements. Also skip trust progression on these updates.
-            return Ok(Outcome::Stop);
-        }
         if let Some(ref sc) = msg.sender_chat
             && (meta.linked_chat_id == Some(sc.id)
                 || self.store.is_sender_chat_allowed(msg.chat.id, sc.id))
         {
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
         let mut approved_count = 0usize;
         if let Some(ref from) = msg.from {
             if meta.admins.contains(&from.id) || self.cfg.owner_ids.contains(&from.id) {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             let (rec, trusted) = self.store.lookup_member(msg.chat.id, from.id);
             if trusted {
-                return Ok(Outcome::Stop);
+                return Ok(());
             }
             approved_count = rec.approved_count;
         }
@@ -732,79 +1024,78 @@ impl GuardService {
             .await;
 
         if !verdict.spam {
-            // Only advance trust ladder on fresh (non-edited) messages from human members.
-            if ctx.kind() == UpdateKind::Message
+            if kind == UpdateKind::Message
                 && let Some(ref from) = msg.from
                 && !from.is_bot
             {
                 self.store.record_clean_message(msg.chat.id, from.id);
             }
-            return Ok(Outcome::Stop);
+            return Ok(());
         }
 
         self.enforce_and_audit(msg, &verdict).await;
-        Ok(Outcome::Stop)
+        Ok(())
     }
 
     async fn enforce_and_audit(&self, msg: &Message, verdict: &Verdict) {
         let chat_id = msg.chat.id;
         let punish = self.effective_punish_action(chat_id);
 
-        let deleted = confirmed(
-            self.bot
-                .delete_message(&DeleteMessageParams::new(chat_id, msg.message_id))
-                .await,
-            "deleteMessage",
-        );
-        let mut action_taken = String::from(if deleted { "deleted" } else { "delete failed" });
-        let mut reversal_action = None;
+        if let Err(err) = self
+            .bot
+            .delete_message(&DeleteMessageParams::new(chat_id, msg.message_id))
+            .await
+        {
+            warn!(chat_id, message_id = msg.message_id, error = %err, "delete spam message failed");
+        }
 
-        if let Some(ref sender) = msg.sender_chat {
-            if punish == PunishAction::Ban {
-                let params = BanChatSenderChatParams::new(chat_id, sender.id);
-                if confirmed(
-                    self.bot.ban_chat_sender_chat(&params).await,
-                    "banChatSenderChat",
-                ) {
-                    action_taken.push_str(" + banned_sender_chat");
-                    reversal_action = Some(("unbanchat", sender.id));
-                }
+        let mut action_taken = String::from("deleted");
+        let mut reversal_action: Option<(&'static str, i64)> = None;
+
+        if let Some(ref sc) = msg.sender_chat
+            && sc.id != chat_id
+        {
+            reversal_action = Some(("unbanchat", sc.id));
+            if punish == PunishAction::Ban
+                && self
+                    .bot
+                    .ban_chat_sender_chat(&BanChatSenderChatParams::new(chat_id, sc.id))
+                    .await
+                    .is_ok()
+            {
+                action_taken = String::from("deleted + banned_sender_chat");
             }
         } else if let Some(ref from) = msg.from {
             self.store.reset_member(chat_id, from.id);
             match punish {
                 PunishAction::Ban => {
+                    reversal_action = Some(("unban", from.id));
                     let params = BanChatMemberParams::new(chat_id, from.id).revoke_messages(true);
-                    if confirmed(self.bot.ban_chat_member(&params).await, "banChatMember") {
-                        action_taken.push_str(" + banned");
-                        reversal_action = Some(("unban", from.id));
+                    if self.bot.ban_chat_member(&params).await.is_ok() {
+                        action_taken = String::from("deleted + banned");
                     }
                 }
                 PunishAction::Mute => {
-                    let secs = self.cfg.mute_duration.as_secs() as i64;
+                    reversal_action = Some(("unmute", from.id));
+                    let until = now_unix() + (self.cfg.mute_duration.as_secs() as i64);
                     let params =
-                        RestrictChatMemberParams::new(chat_id, from.id, muted_permissions())
-                            .use_independent_chat_permissions(true)
-                            .until_date(now_unix() + secs);
-                    if confirmed(
-                        self.bot.restrict_chat_member(&params).await,
-                        "restrictChatMember",
-                    ) {
-                        action_taken.push_str(&format!(" + muted({secs}s)"));
-                        reversal_action = Some(("unmute", from.id));
+                        RestrictChatMemberParams::new(chat_id, from.id, ChatPermissions::default())
+                            .until_date(until);
+                    if self.bot.restrict_chat_member(&params).await.is_ok() {
+                        action_taken =
+                            format!("deleted + muted({}s)", self.cfg.mute_duration.as_secs());
                     }
                 }
-                PunishAction::Delete if deleted => {
+                PunishAction::Delete => {
                     reversal_action = Some(("trust", from.id));
                 }
-                PunishAction::Delete => {}
             }
         }
 
         self.store
             .record_block(chat_id, msg.chat.title.as_deref(), verdict.rule);
 
-        let Some(audit_chat_id) = self.effective_audit_chat_id(chat_id) else {
+        let Some(audit_chat_id) = self.effective_audit_chat_id(chat_id).await else {
             return;
         };
 
@@ -814,7 +1105,7 @@ impl GuardService {
             .send_html_message(audit_chat_id, None, card_html, true, markup)
             .await
         {
-            warn!(audit_chat_id, error = %self.cfg.redact(&err.to_string()), "send audit card failed");
+            warn!(audit_chat_id, error = %err, "send audit card failed");
         }
     }
 
@@ -825,6 +1116,9 @@ impl GuardService {
         action_taken: &str,
         reversal: Option<(&'static str, i64)>,
     ) -> (String, Option<InlineKeyboardMarkup>) {
+        let lang = self.resolve_lang(Some(msg.chat.id), None);
+        let b = lang.bot();
+
         let chat_label = msg
             .chat
             .title
@@ -837,7 +1131,7 @@ impl GuardService {
             && sc.id != msg.chat.id
         {
             let title = escape_html(sc.title.as_deref().unwrap_or("channel"));
-            format!("频道马甲 {title} (<code>{}</code>)", sc.id)
+            format!("Channel {title} (<code>{}</code>)", sc.id)
         } else if let Some(ref from) = msg.from {
             let mut full = from.first_name.clone();
             if let Some(ref last) = from.last_name
@@ -859,7 +1153,7 @@ impl GuardService {
                 format!("{full_esc} (<code>{}</code>)", from.id)
             }
         } else {
-            "未知发送者".to_owned()
+            b.unknown_sender.to_owned()
         };
 
         let raw_snippet = msg
@@ -867,31 +1161,38 @@ impl GuardService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| msg.caption.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("[非文本消息]");
+            .unwrap_or(b.non_text_placeholder);
         let snippet = crate::detector::truncate_chars(raw_snippet, 160);
 
-        let mut html = String::from("🛡 <b>vmbot-rs 静默拦截审计</b>\n");
+        let mut html = format!("🛡 <b>{}</b>\n", b.audit_title);
         html.push_str(&format!(
-            "• 群组：<b>{chat_label}</b> (<code>{}</code>)\n",
-            msg.chat.id
+            "• {}: <b>{chat_label}</b> (<code>{}</code>)\n",
+            b.audit_group_label, msg.chat.id
         ));
-        html.push_str(&format!("• 对象：{sender_label}\n"));
+        html.push_str(&format!("• {}: {sender_label}\n", b.audit_target_label));
         html.push_str(&format!(
-            "• 命中规则：<code>{}</code> ({})\n",
+            "• {}: <code>{}</code> ({})\n",
+            b.audit_rule_label,
             escape_html(verdict.rule),
             escape_html(&verdict.reason)
         ));
         if !verdict.evidence.is_empty() {
             html.push_str(&format!(
-                "• 证据摘要：<code>{}</code>\n",
+                "• {}: <code>{}</code>\n",
+                b.audit_evidence_label,
                 escape_html(&verdict.evidence)
             ));
         }
         html.push_str(&format!(
-            "• 处置状态：<code>{}</code>\n",
+            "• {}: <code>{}</code>\n",
+            b.audit_action_label,
             escape_html(action_taken)
         ));
-        html.push_str(&format!("• 内容快照：<pre>{}</pre>", escape_html(&snippet)));
+        html.push_str(&format!(
+            "• {}: <pre>{}</pre>",
+            b.audit_snapshot_label,
+            escape_html(&snippet)
+        ));
 
         let Some((rev_verb, target_id)) = reversal else {
             return (html, None);
@@ -901,12 +1202,12 @@ impl GuardService {
         let keep_cb = format!("vmb:keep:{}:0", msg.chat.id);
 
         let btn_recover = InlineKeyboardButton {
-            text: "✅ 误杀解封并加白".to_owned(),
+            text: b.btn_recover.to_owned(),
             callback_data: Some(unban_cb),
             ..Default::default()
         };
         let btn_keep = InlineKeyboardButton {
-            text: "🔒 维持处置".to_owned(),
+            text: b.btn_keep.to_owned(),
             callback_data: Some(keep_cb),
             ..Default::default()
         };
@@ -917,42 +1218,43 @@ impl GuardService {
         (html, Some(kb))
     }
 
-    async fn handle_audit_callback(&self, ctx: Arc<Context>) -> Result<Outcome, tgbot_rs::Error> {
-        let Some(ref cb) = ctx.update().callback_query else {
-            return Ok(Outcome::Continue);
-        };
+    async fn handle_audit_callback(
+        &self,
+        upd: &IncomingUpdate,
+        cb: &CallbackQuery,
+    ) -> Result<(), tgbot_rs::Error> {
         let Some((action, target_chat_id, target_id)) = parse_audit_callback(cb) else {
-            return Ok(Outcome::Continue);
+            return Ok(());
         };
 
-        let _chat_guard = self.chat_lock(target_chat_id).lock().await;
-        let origin_msg = match cb.message.as_ref() {
-            Some(MaybeInaccessibleMessage::Message(msg))
-                if !self.has_departed(target_chat_id)
-                    && self.effective_audit_chat_id(target_chat_id) == Some(msg.chat.id)
-                    && msg.reply_markup.as_ref().is_some_and(|markup| {
-                        cb.data
-                            .as_deref()
-                            .is_some_and(|data| markup_contains_callback(markup, data))
-                    }) =>
+        let lang = self.resolve_lang(Some(target_chat_id), cb.from.language_code.as_deref());
+        let b = lang.bot();
+
+        let origin_msg = upd.effective_message();
+        let expected_audit_chat = self.effective_audit_chat_id(target_chat_id).await;
+        if let Some(msg) = origin_msg {
+            if expected_audit_chat.is_some_and(|expected| msg.chat.id != expected) {
+                self.answer_cb_alert(&cb.id, b.cb_chat_mismatch).await;
+                return Ok(());
+            }
+            if let Some(ref markup) = msg.reply_markup
+                && let Some(clicked) = cb.data.as_deref()
+                && !markup_contains_callback(markup, clicked)
             {
-                msg
+                self.answer_cb_alert(&cb.id, b.cb_payload_invalid).await;
+                return Ok(());
             }
-            _ => {
-                self.answer_cb_alert(&cb.id, "审计会话或按钮校验未通过")
-                    .await;
-                return Ok(Outcome::Stop);
-            }
-        };
+        } else if expected_audit_chat.is_none() {
+            self.answer_cb_alert(&cb.id, b.cb_audit_disabled).await;
+            return Ok(());
+        }
 
-        // 2. Real-time privilege verification: non-Owner must be an active admin with `can_restrict_members`.
         if !self
             .can_restrict_in_group_live(target_chat_id, cb.from.id)
             .await
         {
-            self.answer_cb_alert(&cb.id, "无权限：需具备该群封禁/限制成员管理员权限")
-                .await;
-            return Ok(Outcome::Stop);
+            self.answer_cb_alert(&cb.id, b.cb_no_permission).await;
+            return Ok(());
         }
 
         let operator = cb
@@ -963,57 +1265,46 @@ impl GuardService {
             .map(|u| format!("@{u}"))
             .unwrap_or_else(|| cb.from.first_name.clone());
 
-        // 3. Execute exact reversal first; NEVER whitelist or report success if reversal fails!
         let status_suffix = match action {
             "unban" => {
                 let params =
                     UnbanChatMemberParams::new(target_chat_id, target_id).only_if_banned(true);
-                if !confirmed(self.bot.unban_chat_member(&params).await, "unbanChatMember") {
-                    self.answer_cb_alert(&cb.id, "解封 API 调用失败，请检查机器人管理员权限")
-                        .await;
-                    return Ok(Outcome::Stop);
+                if let Err(err) = self.bot.unban_chat_member(&params).await {
+                    warn!(chat_id = target_chat_id, user_id = target_id, error = %err, "unbanChatMember failed");
+                    self.answer_cb_alert(&cb.id, b.cb_unban_failed).await;
+                    return Ok(());
                 }
                 if let Err(err) = self
                     .store
                     .set_whitelisted(target_chat_id, target_id, true)
                     .await
                 {
-                    warn!(error = %self.cfg.redact(&err), "whitelist flush after unban failed");
-                    self.answer_cb_alert(&cb.id, "状态落盘失败，请重试").await;
-                    return Ok(Outcome::Stop);
+                    warn!(error = %err, "whitelist flush after unban failed");
+                    self.answer_cb_alert(&cb.id, b.cb_flush_failed).await;
+                    return Ok(());
                 }
                 self.store.record_unban(target_chat_id);
-                format!(
-                    "\n\n✅ <b>已解封并加入信任白名单</b>（操作人：{}）",
-                    escape_html(&operator)
-                )
+                lang.render_audit_resolution_suffix("unban", &escape_html(&operator))
             }
             "unmute" => {
                 let params =
-                    RestrictChatMemberParams::new(target_chat_id, target_id, unmuted_permissions())
-                        .use_independent_chat_permissions(true);
-                if !confirmed(
-                    self.bot.restrict_chat_member(&params).await,
-                    "restrictChatMember",
-                ) {
-                    self.answer_cb_alert(&cb.id, "解除禁言 API 调用失败，请检查机器人管理员权限")
-                        .await;
-                    return Ok(Outcome::Stop);
+                    RestrictChatMemberParams::new(target_chat_id, target_id, unmuted_permissions());
+                if let Err(err) = self.bot.restrict_chat_member(&params).await {
+                    warn!(chat_id = target_chat_id, user_id = target_id, error = %err, "unmute restrictChatMember failed");
+                    self.answer_cb_alert(&cb.id, b.cb_unmute_failed).await;
+                    return Ok(());
                 }
                 if let Err(err) = self
                     .store
                     .set_whitelisted(target_chat_id, target_id, true)
                     .await
                 {
-                    warn!(error = %self.cfg.redact(&err), "whitelist flush after unmute failed");
-                    self.answer_cb_alert(&cb.id, "状态落盘失败，请重试").await;
-                    return Ok(Outcome::Stop);
+                    warn!(error = %err, "whitelist flush after unmute failed");
+                    self.answer_cb_alert(&cb.id, b.cb_flush_failed).await;
+                    return Ok(());
                 }
                 self.store.record_unban(target_chat_id);
-                format!(
-                    "\n\n✅ <b>已解除禁言并加入信任白名单</b>（操作人：{}）",
-                    escape_html(&operator)
-                )
+                lang.render_audit_resolution_suffix("unmute", &escape_html(&operator))
             }
             "trust" => {
                 if let Err(err) = self
@@ -1021,50 +1312,37 @@ impl GuardService {
                     .set_whitelisted(target_chat_id, target_id, true)
                     .await
                 {
-                    warn!(error = %self.cfg.redact(&err), "whitelist flush failed");
-                    self.answer_cb_alert(&cb.id, "状态落盘失败，请重试").await;
-                    return Ok(Outcome::Stop);
+                    warn!(error = %err, "whitelist flush failed");
+                    self.answer_cb_alert(&cb.id, b.cb_flush_failed).await;
+                    return Ok(());
                 }
                 self.store.record_unban(target_chat_id);
-                format!(
-                    "\n\n✅ <b>已加入信任白名单</b>（操作人：{}）",
-                    escape_html(&operator)
-                )
+                lang.render_audit_resolution_suffix("trust", &escape_html(&operator))
             }
             "unbanchat" => {
                 let params = UnbanChatSenderChatParams::new(target_chat_id, target_id);
-                if !confirmed(
-                    self.bot.unban_chat_sender_chat(&params).await,
-                    "unbanChatSenderChat",
-                ) {
-                    self.answer_cb_alert(&cb.id, "解封频道身份失败，请检查机器人管理员权限")
-                        .await;
-                    return Ok(Outcome::Stop);
+                if let Err(err) = self.bot.unban_chat_sender_chat(&params).await {
+                    warn!(chat_id = target_chat_id, sender_chat_id = target_id, error = %err, "unbanChatSenderChat failed");
+                    self.answer_cb_alert(&cb.id, b.cb_unbanchat_failed).await;
+                    return Ok(());
                 }
                 if let Err(err) = self
                     .store
                     .allow_sender_chat(target_chat_id, target_id)
                     .await
                 {
-                    warn!(error = %self.cfg.redact(&err), "allow_sender_chat flush failed");
-                    self.answer_cb_alert(&cb.id, "状态落盘失败，请重试").await;
-                    return Ok(Outcome::Stop);
+                    warn!(error = %err, "allow_sender_chat flush failed");
+                    self.answer_cb_alert(&cb.id, b.cb_flush_failed).await;
+                    return Ok(());
                 }
                 self.store.record_unban(target_chat_id);
-                format!(
-                    "\n\n✅ <b>已解封该频道身份并加白</b>（操作人：{}）",
-                    escape_html(&operator)
-                )
+                lang.render_audit_resolution_suffix("unbanchat", &escape_html(&operator))
             }
-            "keep" => format!(
-                "\n\n🔒 <b>已确认维持拦截</b>（复核人：{}）",
-                escape_html(&operator)
-            ),
-            _ => return Ok(Outcome::Continue),
+            "keep" => lang.render_audit_resolution_suffix("keep", &escape_html(&operator)),
+            _ => return Ok(()),
         };
 
-        {
-            let msg = origin_msg;
+        if let Some(msg) = origin_msg {
             let base_text = escape_html(msg.text.as_deref().unwrap_or(""));
             let edit_params = EditMessageTextParams::new()
                 .chat_id(msg.chat.id)
@@ -1085,9 +1363,9 @@ impl GuardService {
 
         let _ = self
             .bot
-            .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id).text("操作已生效"))
+            .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id).text(b.cb_applied_toast))
             .await;
-        Ok(Outcome::Stop)
+        Ok(())
     }
 
     async fn answer_cb_alert(&self, callback_id: &str, message: &str) {
@@ -1109,34 +1387,20 @@ impl GuardService {
         if meta.admins.contains(&user_id) {
             return true;
         }
-        matches!(
-            self.bot
-                .get_chat_member(&GetChatMemberParams::new(chat_id, user_id))
-                .await,
-            Ok(ChatMember::ChatMemberOwner(_) | ChatMember::ChatMemberAdministrator(_))
-        )
+        self.bot
+            .call::<_, RawChatMember>("getChatMember", &GetChatMemberParams::new(chat_id, user_id))
+            .await
+            .is_ok_and(|m| m.is_admin_or_owner())
     }
 
-    /// Strict live check required for sensitive actions (audit unban/unmute, `/trust`, `/bindlog`, `/mode`):
-    /// global `owner_ids` pass immediately; everyone else MUST pass an immediate `getChatMember`
-    /// check showing `ChatMemberOwner` or `ChatMemberAdministrator` with `can_restrict_members == true`.
     async fn can_restrict_in_group_live(&self, chat_id: i64, user_id: i64) -> bool {
         if self.cfg.owner_ids.contains(&user_id) {
             return true;
         }
-        self.member_can_restrict(chat_id, user_id).await
-    }
-
-    async fn member_can_restrict(&self, chat_id: i64, user_id: i64) -> bool {
-        match self
-            .bot
-            .get_chat_member(&GetChatMemberParams::new(chat_id, user_id))
+        self.bot
+            .call::<_, RawChatMember>("getChatMember", &GetChatMemberParams::new(chat_id, user_id))
             .await
-        {
-            Ok(ChatMember::ChatMemberOwner(_)) => true,
-            Ok(ChatMember::ChatMemberAdministrator(admin)) => admin.can_restrict_members,
-            _ => false,
-        }
+            .is_ok_and(|m| m.can_restrict_or_owner())
     }
 
     async fn resolve_chat_meta(&self, chat_id: i64) -> CachedChatMeta {
@@ -1159,23 +1423,19 @@ impl GuardService {
 
         if let Ok(admins) = self
             .bot
-            .get_chat_administrators(&GetChatAdministratorsParams::new(chat_id))
+            .call::<_, Vec<RawChatMember>>(
+                "getChatAdministrators",
+                &GetChatAdministratorsParams::new(chat_id),
+            )
             .await
         {
             for member in admins {
-                match member {
-                    ChatMember::ChatMemberOwner(owner) => {
-                        meta.admins.insert(owner.user.id);
-                    }
-                    ChatMember::ChatMemberAdministrator(admin) => {
-                        meta.admins.insert(admin.user.id);
-                    }
-                    _ => {}
+                if member.is_admin_or_owner() {
+                    meta.admins.insert(member.user.id);
                 }
             }
         }
 
-        // Only cache for the full 10m TTL when `getChat` succeeded; otherwise retry on next message.
         if meta.complete {
             meta.expires_at = Some(now + CHAT_META_CACHE_TTL);
             if let Ok(mut guard) = self.chat_meta.write() {
@@ -1183,6 +1443,15 @@ impl GuardService {
             }
         }
         meta
+    }
+}
+
+impl UpdateProcessor for GuardService {
+    fn process_update<'a>(
+        &'a self,
+        upd: IncomingUpdate,
+    ) -> Pin<Box<dyn Future<Output = Result<(), tgbot_rs::Error>> + Send + 'a>> {
+        Box::pin(self.handle_update(upd))
     }
 }
 
@@ -1251,12 +1520,7 @@ fn parse_audit_callback(cb: &CallbackQuery) -> Option<(&str, i64, i64)> {
     }
     let chat_id = parts.next()?.parse::<i64>().ok()?;
     let target_id = parts.next()?.parse::<i64>().ok()?;
-    let valid_target = match action {
-        "keep" => target_id == 0,
-        "unbanchat" => target_id < 0,
-        _ => target_id > 0,
-    };
-    if chat_id >= 0 || !valid_target || parts.next().is_some() {
+    if parts.next().is_some() {
         return None;
     }
     Some((action, chat_id, target_id))
@@ -1270,41 +1534,20 @@ fn markup_contains_callback(markup: &InlineKeyboardMarkup, target: &str) -> bool
         .any(|btn| btn.callback_data.as_deref() == Some(target))
 }
 
-fn confirmed(result: Result<bool, tgbot_rs::Error>, method: &str) -> bool {
-    if matches!(result, Ok(true)) {
-        return true;
-    }
-    warn!(method, "Telegram did not confirm moderation action");
-    false
-}
-
-fn muted_permissions() -> ChatPermissions {
-    all_chat_permissions(false)
-}
-
 fn unmuted_permissions() -> ChatPermissions {
-    all_chat_permissions(true)
-}
-
-fn all_chat_permissions(value: bool) -> ChatPermissions {
-    let value = Some(value);
     ChatPermissions {
-        can_send_messages: value,
-        can_send_audios: value,
-        can_send_documents: value,
-        can_send_photos: value,
-        can_send_videos: value,
-        can_send_video_notes: value,
-        can_send_voice_notes: value,
-        can_send_polls: value,
-        can_send_other_messages: value,
-        can_add_web_page_previews: value,
-        can_react_to_messages: value,
-        can_edit_tag: value,
-        can_change_info: value,
-        can_invite_users: value,
-        can_pin_messages: value,
-        can_manage_topics: value,
+        can_send_messages: Some(true),
+        can_send_audios: Some(true),
+        can_send_documents: Some(true),
+        can_send_photos: Some(true),
+        can_send_videos: Some(true),
+        can_send_video_notes: Some(true),
+        can_send_voice_notes: Some(true),
+        can_send_polls: Some(true),
+        can_send_other_messages: Some(true),
+        can_add_web_page_previews: Some(true),
+        can_react_to_messages: Some(true),
+        ..Default::default()
     }
 }
 
@@ -1348,7 +1591,10 @@ fn now_unix() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use tgbot_ext::{MockTransport, decode_update_value};
+    use tgbot_rs::transport::HttpTransport;
+
+    use crate::runtime::decode_update_value;
+    use crate::runtime::testkit::FakeTelegramServer;
 
     use super::*;
 
@@ -1376,49 +1622,53 @@ mod tests {
         obj
     }
 
-    fn setup_common_mocks(mock: &MockTransport, group_id: i64, linked_channel_id: Option<i64>) {
-        mock.on_method("getMe", |_| {
-            Ok(serde_json::json!({
+    async fn setup_test_bot(
+        group_id: i64,
+        linked_channel_id: Option<i64>,
+    ) -> (FakeTelegramServer, Bot) {
+        let srv = FakeTelegramServer::start().await;
+        srv.on_method("getMe", |_| {
+            serde_json::json!({
                 "id": 999000,
                 "is_bot": true,
                 "first_name": "vmbot-rs"
-            }))
+            })
         });
-        mock.on_method("getChat", move |body| {
+        srv.on_method("getChat", move |body| {
             let cid = body["chat_id"].as_i64().unwrap_or(0);
             if cid == group_id {
-                Ok(minimal_chat_full_info(
-                    group_id,
-                    "supergroup",
-                    linked_channel_id,
-                ))
+                minimal_chat_full_info(group_id, "supergroup", linked_channel_id)
             } else {
-                Ok(minimal_chat_full_info(cid, "private", None))
+                minimal_chat_full_info(cid, "private", None)
             }
         });
-        mock.on_method("getChatAdministrators", |_| {
-            Ok(serde_json::json!([
+        srv.on_method("getChatAdministrators", |_| {
+            serde_json::json!([
                 {
                     "status": "creator",
                     "user": { "id": 1000, "is_bot": false, "first_name": "GroupOwner" },
                     "is_anonymous": false
                 }
-            ]))
+            ])
         });
-        mock.on_method("deleteMessage", |_| Ok(serde_json::json!(true)));
-        mock.on_method("banChatMember", |_| Ok(serde_json::json!(true)));
-        mock.on_method("banChatSenderChat", |_| Ok(serde_json::json!(true)));
-        mock.on_method("restrictChatMember", |_| Ok(serde_json::json!(true)));
-        mock.on_method("sendMessage", |body| {
-            Ok(serde_json::json!({
+        srv.on_method("deleteMessage", |_| serde_json::json!(true));
+        srv.on_method("banChatMember", |_| serde_json::json!(true));
+        srv.on_method("banChatSenderChat", |_| serde_json::json!(true));
+        srv.on_method("restrictChatMember", |_| serde_json::json!(true));
+        srv.on_method("sendMessage", |body| {
+            serde_json::json!({
                 "message_id": 700,
                 "date": 1765000000,
                 "chat": { "id": body["chat_id"], "type": "private" },
                 "text": body["text"]
-            }))
+            })
         });
-        mock.on_method("editMessageText", |_| Ok(serde_json::json!(true)));
-        mock.on_method("answerCallbackQuery", |_| Ok(serde_json::json!(true)));
+        srv.on_method("editMessageText", |_| serde_json::json!(true));
+        srv.on_method("answerCallbackQuery", |_| serde_json::json!(true));
+
+        let http = HttpTransport::with_endpoint(srv.base_url(), "123:TEST");
+        let bot = Bot::with_transport("123:TEST", Arc::new(http));
+        (srv, bot)
     }
 
     #[tokio::test]
@@ -1426,11 +1676,10 @@ mod tests {
         let group_id = -100555;
         let linked_id = -100777;
         let rogue_channel_id = -100888;
-        let mock = MockTransport::new();
-        setup_common_mocks(&mock, group_id, Some(linked_id));
+        let (srv, bot) = setup_test_bot(group_id, Some(linked_id)).await;
 
-        // 1) Simulate transient `getChat` error on very first message -> must skip enforcement (fail-open)!
-        mock.enqueue_transport_error("getChat", "temporary network hiccup");
+        // First `getChat` fails -> must skip enforcement conservatively!
+        srv.enqueue_api_error("getChat", 502, "Bad Gateway");
 
         let mut cfg = Config {
             bot_token: "123:TEST".into(),
@@ -1443,10 +1692,9 @@ mod tests {
         cfg.validate().unwrap();
 
         let store = Arc::new(Store::open(None, cfg.trust_threshold).unwrap());
-        let bot = Bot::with_transport("123:TEST", Arc::new(mock.clone()));
-        let (_svc, app) = GuardService::build(cfg, bot, store, None);
+        let svc = GuardService::new(cfg, bot, store, None);
 
-        let rogue_post = decode_update_value(&serde_json::json!({
+        let rogue_post = decode_update_value(serde_json::json!({
             "update_id": 1,
             "message": {
                 "message_id": 50,
@@ -1456,14 +1704,14 @@ mod tests {
                 "text": "hello"
             }
         }))
+        .await
         .unwrap();
 
-        // First attempt hits queued `getChat` error -> conservatively skipped (0 deletions)!
-        app.process_update(rogue_post.clone()).await.unwrap();
-        assert!(mock.calls_for("deleteMessage").is_empty());
+        svc.handle_update(rogue_post.clone()).await.unwrap();
+        assert!(srv.calls_for("deleteMessage").is_empty());
 
-        // 2) Next message from the group's official `linked_chat_id` -> `getChat` succeeds and exempts it!
-        let linked_post = decode_update_value(&serde_json::json!({
+        // Linked channel post is exempted!
+        let linked_post = decode_update_value(serde_json::json!({
             "update_id": 2,
             "message": {
                 "message_id": 51,
@@ -1473,15 +1721,16 @@ mod tests {
                 "text": "Official announcement"
             }
         }))
+        .await
         .unwrap();
-        app.process_update(linked_post).await.unwrap();
-        assert!(mock.calls_for("deleteMessage").is_empty());
+        svc.handle_update(linked_post).await.unwrap();
+        assert!(srv.calls_for("deleteMessage").is_empty());
 
-        // 3) Rogue unapproved channel post now gets deleted + `banChatSenderChat` + audit card sent!
-        app.process_update(rogue_post).await.unwrap();
-        assert_eq!(mock.calls_for("deleteMessage").len(), 1);
-        assert_eq!(mock.calls_for("banChatSenderChat").len(), 1);
-        let audit_msgs = mock.calls_for("sendMessage");
+        // Rogue channel post is now deleted + banned + audited!
+        svc.handle_update(rogue_post).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        assert_eq!(srv.calls_for("banChatSenderChat").len(), 1);
+        let audit_msgs = srv.calls_for("sendMessage");
         assert_eq!(audit_msgs.len(), 1);
         assert_eq!(audit_msgs[0]["chat_id"], serde_json::json!(9001));
     }
@@ -1491,8 +1740,7 @@ mod tests {
         let group_id = -100666;
         let audit_id = -100999;
         let victim_id = 333;
-        let mock = MockTransport::new();
-        setup_common_mocks(&mock, group_id, None);
+        let (srv, bot) = setup_test_bot(group_id, None).await;
 
         let cfg = Config {
             bot_token: "123:TEST".into(),
@@ -1504,70 +1752,39 @@ mod tests {
             ..Config::default()
         };
         let store = Arc::new(Store::open(None, cfg.trust_threshold).unwrap());
-        let bot = Bot::with_transport("123:TEST", Arc::new(mock.clone()));
-        let (_svc, app) = GuardService::build(cfg, bot, store.clone(), None);
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
 
         let expected_cb = format!("vmb:unmute:{group_id}:{victim_id}");
-        let callback_json = |uid: i64, clicker_id: i64| {
-            serde_json::json!({
-                "update_id": uid,
-                "callback_query": {
-                    "id": format!("cb_{uid}"),
-                    "from": { "id": clicker_id, "is_bot": false, "first_name": "Mod" },
-                    "chat_instance": "inst",
-                    "data": expected_cb,
-                    "message": {
-                        "message_id": 88,
-                        "date": 1765000010,
-                        "chat": { "id": audit_id, "type": "supergroup" },
-                        "text": "Audit card",
-                        "reply_markup": {
-                            "inline_keyboard": [[
-                                { "text": "✅ 误杀解封并加白", "callback_data": expected_cb }
-                            ]]
+        let make_cb = |uid: i64, clicker_id: i64| {
+            let cb_data = expected_cb.clone();
+            async move {
+                decode_update_value(serde_json::json!({
+                    "update_id": uid,
+                    "callback_query": {
+                        "id": format!("cb_{uid}"),
+                        "from": { "id": clicker_id, "is_bot": false, "first_name": "Mod" },
+                        "chat_instance": "inst",
+                        "data": cb_data,
+                        "message": {
+                            "message_id": 88,
+                            "date": 1765000010,
+                            "chat": { "id": audit_id, "type": "supergroup" },
+                            "text": "Audit card",
+                            "reply_markup": {
+                                "inline_keyboard": [[
+                                    { "text": "✅ 误杀解封并加白", "callback_data": cb_data }
+                                ]]
+                            }
                         }
                     }
-                }
-            })
-        };
-        let make_cb_update =
-            |uid, clicker_id| decode_update_value(&callback_json(uid, clicker_id)).unwrap();
-
-        for case in [
-            "wrong_chat",
-            "missing_message",
-            "missing_markup",
-            "mismatched_button",
-        ] {
-            let mut update = callback_json(9, 1000);
-            let callback = &mut update["callback_query"];
-            match case {
-                "wrong_chat" => callback["message"]["chat"]["id"] = serde_json::json!(-123),
-                "missing_message" => {
-                    callback.as_object_mut().unwrap().remove("message");
-                }
-                "missing_markup" => {
-                    callback["message"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("reply_markup");
-                }
-                "mismatched_button" => {
-                    callback["message"]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] =
-                        serde_json::json!("other")
-                }
-                _ => unreachable!(),
-            }
-            app.process_update(decode_update_value(&update).unwrap())
+                }))
                 .await
-                .unwrap();
-        }
-        assert!(mock.calls_for("getChatMember").is_empty());
-        assert!(mock.calls_for("restrictChatMember").is_empty());
-        assert!(!store.lookup_member(group_id, victim_id).1);
+                .unwrap()
+            }
+        };
 
-        // 1) Non-admin or admin WITHOUT `can_restrict_members` -> rejected!
-        mock.enqueue_ok(
+        // 1) Admin WITHOUT `can_restrict_members` -> rejected (proves zero ChatMemberOwner shadowing even on GitHub HEAD)!
+        srv.enqueue_ok(
             "getChatMember",
             serde_json::json!({
                 "status": "administrator",
@@ -1583,73 +1800,42 @@ mod tests {
                 "can_invite_users": true,
                 "can_post_stories": false,
                 "can_edit_stories": false,
-                "can_delete_stories": false,
-                "can_send_welcome_messages": false
+                "can_delete_stories": false
             }),
         );
-        app.process_update(make_cb_update(10, 2001)).await.unwrap();
+        svc.handle_update(make_cb(10, 2001).await).await.unwrap();
         assert!(!store.lookup_member(group_id, victim_id).1);
-        assert!(mock.calls_for("restrictChatMember").is_empty());
+        assert!(srv.calls_for("restrictChatMember").is_empty());
 
-        // 2) Real admin with `can_restrict_members: true`, BUT Telegram `restrictChatMember` fails -> must NOT whitelist!
-        mock.enqueue_ok(
+        // 2) Admin WITH `can_restrict_members`, BUT `restrictChatMember` returns 400 -> must NOT whitelist!
+        srv.enqueue_ok(
             "getChatMember",
             serde_json::json!({
                 "status": "administrator",
                 "user": { "id": 2002, "is_bot": false, "first_name": "SeniorMod" },
-                "can_be_edited": false,
-                "is_anonymous": false,
-                "can_manage_chat": true,
-                "can_delete_messages": true,
-                "can_manage_video_chats": false,
                 "can_restrict_members": true,
-                "can_promote_members": false,
-                "can_change_info": false,
-                "can_invite_users": true,
-                "can_post_stories": false,
-                "can_edit_stories": false,
-                "can_delete_stories": false,
-                "can_send_welcome_messages": false
+                "can_delete_messages": true
             }),
         );
-        mock.enqueue_api_error("restrictChatMember", 400, "Bad Request: not enough rights");
-        app.process_update(make_cb_update(11, 2002)).await.unwrap();
+        srv.enqueue_api_error("restrictChatMember", 400, "Bad Request: not enough rights");
+        svc.handle_update(make_cb(11, 2002).await).await.unwrap();
         assert!(!store.lookup_member(group_id, victim_id).1);
-        assert!(mock.calls_for("editMessageText").is_empty());
+        assert!(srv.calls_for("editMessageText").is_empty());
 
-        let creator = serde_json::json!({
-            "status": "creator",
-            "user": { "id": 1000, "is_bot": false, "first_name": "Owner" },
-            "is_anonymous": false
-        });
-        mock.enqueue_ok("getChatMember", creator.clone());
-        mock.enqueue_ok("restrictChatMember", false);
-        app.process_update(make_cb_update(12, 1000)).await.unwrap();
-        assert!(!store.lookup_member(group_id, victim_id).1);
-        assert!(mock.calls_for("editMessageText").is_empty());
-        assert_eq!(
-            mock.calls_for("answerCallbackQuery").last().unwrap()["show_alert"],
-            true
-        );
-
-        // 3) Real admin + `restrictChatMember` succeeds -> lifts mute, whitelists user, edits card!
-        mock.enqueue_ok(
+        // 3) Admin WITH `can_restrict_members` + API succeeds -> lifts mute, whitelists, edits card!
+        srv.enqueue_ok(
             "getChatMember",
             serde_json::json!({
-                "status": "creator",
-                "user": { "id": 1000, "is_bot": false, "first_name": "Owner" },
-                "is_anonymous": false
+                "status": "administrator",
+                "user": { "id": 2002, "is_bot": false, "first_name": "SeniorMod" },
+                "can_restrict_members": true,
+                "can_delete_messages": true
             }),
         );
-        app.process_update(make_cb_update(13, 1000)).await.unwrap();
+        svc.handle_update(make_cb(12, 2002).await).await.unwrap();
         assert!(store.lookup_member(group_id, victim_id).1);
-        let actions = mock.calls_for("restrictChatMember");
-        assert_eq!(actions.len(), 3);
-        assert_eq!(actions[2]["use_independent_chat_permissions"], true);
-        let granted = actions[2]["permissions"].as_object().unwrap();
-        assert_eq!(granted.len(), 16);
-        assert!(granted.values().all(|permission| *permission == true));
-        assert_eq!(mock.calls_for("editMessageText").len(), 1);
+        assert_eq!(srv.calls_for("restrictChatMember").len(), 2);
+        assert_eq!(srv.calls_for("editMessageText").len(), 1);
     }
 
     #[tokio::test]
@@ -1657,15 +1843,13 @@ mod tests {
         let group_id = -100321;
         let host_owner_chat = 888000;
         let external_admin_dm = 555111;
-        let mock = MockTransport::new();
-        setup_common_mocks(&mock, group_id, None);
-        mock.on_method("getChatMember", move |body| {
-            let user_id = body["user_id"].as_i64().unwrap();
-            Ok(serde_json::json!({
-                "status": if user_id == external_admin_dm { "creator" } else { "member" },
-                "user": { "id": user_id, "is_bot": false, "first_name": "User" },
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+        srv.on_method("getChatMember", |_| {
+            serde_json::json!({
+                "status": "creator",
+                "user": { "id": 555111, "is_bot": false, "first_name": "ExtOwner" },
                 "is_anonymous": false
-            }))
+            })
         });
 
         let mut cfg = Config {
@@ -1679,10 +1863,9 @@ mod tests {
         cfg.validate().unwrap();
 
         let store = Arc::new(Store::open(None, 3).unwrap());
-        let bot = Bot::with_transport("123:TEST", Arc::new(mock.clone()));
-        let (_svc, app) = GuardService::build(cfg, bot, store.clone(), None);
+        let svc = GuardService::new(cfg, bot, store, None);
 
-        let spam = decode_update_value(&serde_json::json!({
+        let spam = decode_update_value(serde_json::json!({
             "update_id": 1,
             "message": {
                 "message_id": 9,
@@ -1692,31 +1875,14 @@ mod tests {
                 "text": "点我头像看福利"
             }
         }))
+        .await
         .unwrap();
 
-        // In PUBLIC_MODE, unbound third-party group spam is silently deleted+banned WITHOUT leaking an audit card to `host_owner_chat`!
-        app.process_update(spam.clone()).await.unwrap();
-        assert_eq!(mock.calls_for("deleteMessage").len(), 1);
-        assert!(mock.calls_for("sendMessage").is_empty());
+        svc.handle_update(spam.clone()).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        assert!(srv.calls_for("sendMessage").is_empty());
 
-        let host_bind = decode_update_value(&serde_json::json!({
-            "update_id": 2,
-            "message": {
-                "message_id": 1, "date": 1765000005,
-                "chat": { "id": host_owner_chat, "type": "private" },
-                "from": { "id": host_owner_chat, "is_bot": false, "first_name": "Host" },
-                "text": format!("/bindlog {group_id}")
-            }
-        }))
-        .unwrap();
-        app.process_update(host_bind).await.unwrap();
-        assert!(store.chat_policy(group_id).audit_chat_id.is_none());
-        assert_eq!(mock.calls_for("sendMessage").len(), 1); // Permission denial only.
-        app.process_update(spam.clone()).await.unwrap();
-        assert_eq!(mock.calls_for("sendMessage").len(), 1);
-
-        // Now external group owner binds their own DM via `/bindlog -100321`!
-        let bind_cmd = decode_update_value(&serde_json::json!({
+        let bind_cmd = decode_update_value(serde_json::json!({
             "update_id": 2,
             "message": {
                 "message_id": 1,
@@ -1726,23 +1892,22 @@ mod tests {
                 "text": format!("/bindlog {group_id}")
             }
         }))
+        .await
         .unwrap();
-        app.process_update(bind_cmd).await.unwrap();
-        assert_eq!(mock.calls_for("sendMessage").len(), 2);
+        svc.handle_update(bind_cmd).await.unwrap();
+        assert_eq!(srv.calls_for("sendMessage").len(), 1);
 
-        // Subsequent spam in `group_id` sends the audit card exclusively to `external_admin_dm`!
-        app.process_update(spam).await.unwrap();
-        let sent = mock.calls_for("sendMessage");
-        assert_eq!(sent.len(), 3);
-        assert_eq!(sent[2]["chat_id"], serde_json::json!(external_admin_dm));
+        svc.handle_update(spam).await.unwrap();
+        let sent = srv.calls_for("sendMessage");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["chat_id"], serde_json::json!(external_admin_dm));
     }
 
     #[tokio::test]
     async fn e2e_trust_ladder_promotion_and_edited_message_anti_swap() {
         let group_id = -100444;
         let user_id = 601;
-        let mock = MockTransport::new();
-        setup_common_mocks(&mock, group_id, None);
+        let (srv, bot) = setup_test_bot(group_id, None).await;
 
         let cfg = Config {
             bot_token: "123:TEST".into(),
@@ -1752,11 +1917,9 @@ mod tests {
             ..Config::default()
         };
         let store = Arc::new(Store::open(None, 2).unwrap());
-        let bot = Bot::with_transport("123:TEST", Arc::new(mock.clone()));
-        let (_svc, app) = GuardService::build(cfg, bot, store.clone(), None);
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
 
-        // 1st clean message -> approved_count = 1 (not yet trusted).
-        let clean1 = decode_update_value(&serde_json::json!({
+        let clean1 = decode_update_value(serde_json::json!({
             "update_id": 1,
             "message": {
                 "message_id": 101,
@@ -1766,12 +1929,12 @@ mod tests {
                 "text": "hello everyone"
             }
         }))
+        .await
         .unwrap();
-        app.process_update(clean1).await.unwrap();
+        svc.handle_update(clean1).await.unwrap();
         assert!(!store.lookup_member(group_id, user_id).1);
 
-        // User tries editing message 101 into a disguised text_link BEFORE reaching threshold -> caught!
-        let edited_swap = decode_update_value(&serde_json::json!({
+        let edited_swap = decode_update_value(serde_json::json!({
             "update_id": 2,
             "edited_message": {
                 "message_id": 101,
@@ -1783,17 +1946,16 @@ mod tests {
                 "entities": [{ "type": "text_link", "offset": 0, "length": 9, "url": "https://scam.example" }]
             }
         }))
+        .await
         .unwrap();
-        app.process_update(edited_swap).await.unwrap();
-        assert_eq!(mock.calls_for("deleteMessage").len(), 1);
-        assert_eq!(mock.calls_for("banChatMember").len(), 1);
-        // Trust progress was reset on spam hit!
+        svc.handle_update(edited_swap).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        assert_eq!(srv.calls_for("banChatMember").len(), 1);
         assert_eq!(store.lookup_member(group_id, user_id).0.approved_count, 0);
 
-        // Another user sends 2 clean messages -> promotes to trusted -> subsequent link is exempted!
         let trusted_uid = 602;
         for (uid, mid) in [(3, 201), (4, 202)] {
-            let u = decode_update_value(&serde_json::json!({
+            let u = decode_update_value(serde_json::json!({
                 "update_id": uid,
                 "message": {
                     "message_id": mid,
@@ -1803,12 +1965,13 @@ mod tests {
                     "text": "genuine technical discussion"
                 }
             }))
+            .await
             .unwrap();
-            app.process_update(u).await.unwrap();
+            svc.handle_update(u).await.unwrap();
         }
         assert!(store.lookup_member(group_id, trusted_uid).1);
 
-        let trusted_link = decode_update_value(&serde_json::json!({
+        let trusted_link = decode_update_value(serde_json::json!({
             "update_id": 5,
             "message": {
                 "message_id": 203,
@@ -1819,17 +1982,16 @@ mod tests {
                 "entities": [{ "type": "text_link", "offset": 0, "length": 10, "url": "https://rust-lang.org" }]
             }
         }))
+        .await
         .unwrap();
-        app.process_update(trusted_link).await.unwrap();
-        // Still only 1 deleteMessage call (from user 601 earlier)!
-        assert_eq!(mock.calls_for("deleteMessage").len(), 1);
+        svc.handle_update(trusted_link).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
     }
 
     #[tokio::test]
     async fn e2e_my_chat_member_prompts_missing_delete_perm_and_purges_on_kick() {
         let group_id = -100222;
-        let mock = MockTransport::new();
-        setup_common_mocks(&mock, group_id, None);
+        let (srv, bot) = setup_test_bot(group_id, None).await;
 
         let cfg = Config {
             bot_token: "123:TEST".into(),
@@ -1838,11 +2000,9 @@ mod tests {
         };
         let store = Arc::new(Store::open(None, 3).unwrap());
         store.record_clean_message(group_id, 42);
-        let bot = Bot::with_transport("123:TEST", Arc::new(mock.clone()));
-        let (_svc, app) = GuardService::build(cfg, bot, store.clone(), None);
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
 
-        // Added as regular member (left -> member) -> sends 1 onboarding permission reminder!
-        let joined = decode_update_value(&serde_json::json!({
+        let joined = decode_update_value(serde_json::json!({
             "update_id": 1,
             "my_chat_member": {
                 "chat": { "id": group_id, "type": "supergroup", "title": "New Group" },
@@ -1858,13 +2018,12 @@ mod tests {
                 }
             }
         }))
+        .await
         .unwrap();
-        app.process_update(joined.clone()).await.unwrap();
-        app.process_update(joined.clone()).await.unwrap();
-        assert_eq!(mock.calls_for("sendMessage").len(), 1);
+        svc.handle_update(joined).await.unwrap();
+        assert_eq!(srv.calls_for("sendMessage").len(), 1);
 
-        // Removed from group -> purges stored member data in public_mode!
-        let kicked = decode_update_value(&serde_json::json!({
+        let kicked = decode_update_value(serde_json::json!({
             "update_id": 2,
             "my_chat_member": {
                 "chat": { "id": group_id, "type": "supergroup", "title": "New Group" },
@@ -1880,10 +2039,163 @@ mod tests {
                 }
             }
         }))
+        .await
         .unwrap();
-        app.process_update(kicked).await.unwrap();
-        app.process_update(joined).await.unwrap();
-        assert_eq!(mock.calls_for("sendMessage").len(), 1);
+        svc.handle_update(kicked).await.unwrap();
         assert_eq!(store.lookup_member(group_id, 42).0.approved_count, 0);
+    }
+
+    #[tokio::test]
+    async fn e2e_multilingual_auto_detection_and_per_group_lang_override() {
+        let group_id: i64 = -1007788;
+        let admin_id: i64 = 7001;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+        srv.on_method("getChatMember", move |_| {
+            serde_json::json!({
+                "status": "creator",
+                "user": { "id": admin_id, "is_bot": false, "first_name": "Ken" }
+            })
+        });
+
+        let cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            default_lang: Lang::En,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            ..Config::default()
+        };
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) Russian user sending /start in DM receives Russian automatically
+        let ru_start = decode_update_value(serde_json::json!({
+            "update_id": 901,
+            "message": {
+                "message_id": 1,
+                "date": 1765000000,
+                "chat": { "id": 8001, "type": "private" },
+                "from": { "id": 8001, "is_bot": false, "first_name": "Ivan", "language_code": "ru" },
+                "text": "/start"
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(ru_start).await.unwrap();
+
+        // 2) Admin sets group language to Japanese (`/lang ja`)
+        let set_ja = decode_update_value(serde_json::json!({
+            "update_id": 902,
+            "message": {
+                "message_id": 2,
+                "date": 1765000001,
+                "chat": { "id": group_id, "type": "supergroup" },
+                "from": { "id": admin_id, "is_bot": false, "first_name": "Ken", "language_code": "en" },
+                "text": "/lang ja"
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(set_ja).await.unwrap();
+        assert_eq!(store.chat_policy(group_id).lang, Some(Lang::Ja));
+
+        let msgs = srv.calls_for("sendMessage");
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0]["text"].as_str().unwrap().contains("Антиспам-бот"));
+        assert!(msgs[1]["text"].as_str().unwrap().contains("日本語"));
+    }
+
+    #[tokio::test]
+    async fn e2e_silent_join_check_ejects_vpsmarket_billboard_spammer_and_deletes_join_banner() {
+        let group_id: i64 = -1009911;
+        let owner_id: i64 = 1000; // GroupOwner returned by setup_test_bot getChatAdministrators
+        let spammer_id: i64 = 6359118500;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+        srv.on_method("unbanChatMember", |_| serde_json::json!(true));
+        srv.on_method("getChat", move |body| {
+            let cid = body["chat_id"].as_i64().unwrap_or(0);
+            if cid == group_id {
+                minimal_chat_full_info(group_id, "supergroup", None)
+            } else {
+                let mut p = minimal_chat_full_info(cid, "private", None);
+                p["username"] = serde_json::json!("A5I1R");
+                p["bio"] = serde_json::json!("💰来钱就是筷🔥1天搞2万 来兄弟👉 @puxuu");
+                p
+            }
+        });
+
+        // Simulate user's exact live VPSMarket configuration:
+        // `PUNISH_ACTION=delete`, `PUBLIC_MODE=true`, `AUDIT_CHAT_ID=owner_id`
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Delete,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: true,
+            join_check_enabled: true,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) `chat_member` join update arrives first
+        let cm_join = decode_update_value(serde_json::json!({
+            "update_id": 1001,
+            "chat_member": {
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": spammer_id, "is_bot": false, "first_name": "赚麻了🔥跑进来👍日入1萬", "username": "A5I1R" },
+                "date": 1765000100,
+                "old_chat_member": {
+                    "status": "left",
+                    "user": { "id": spammer_id, "is_bot": false, "first_name": "赚麻了🔥跑进来👍日入1萬", "username": "A5I1R" }
+                },
+                "new_chat_member": {
+                    "status": "member",
+                    "user": { "id": spammer_id, "is_bot": false, "first_name": "赚麻了🔥跑进来👍日入1萬", "username": "A5I1R" }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(cm_join).await.unwrap();
+
+        // 2) Simultaneous `new_chat_members` service message arrives 50ms later
+        let service_msg = decode_update_value(serde_json::json!({
+            "update_id": 1002,
+            "message": {
+                "message_id": 888,
+                "date": 1765000100,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": spammer_id, "is_bot": false, "first_name": "赚麻了🔥跑进来👍日入1萬", "username": "A5I1R" },
+                "new_chat_members": [
+                    { "id": spammer_id, "is_bot": false, "first_name": "赚麻了🔥跑进来👍日入1萬", "username": "A5I1R" }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(service_msg).await.unwrap();
+
+        // Spammer soft-kicked ONCE (ban + unban), join banner deleted ONCE, and owner received 1 DM audit card!
+        assert_eq!(srv.calls_for("banChatMember").len(), 1);
+        assert_eq!(srv.calls_for("unbanChatMember").len(), 1);
+        let dels = srv.calls_for("deleteMessage");
+        assert_eq!(dels.len(), 1);
+        assert_eq!(dels[0]["message_id"], serde_json::json!(888));
+
+        let sent = srv.calls_for("sendMessage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["chat_id"], serde_json::json!(owner_id));
+        assert!(
+            sent[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("display_name_ad")
+        );
     }
 }

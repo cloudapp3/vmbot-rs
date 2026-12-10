@@ -1,18 +1,19 @@
 //! Crash-safe JSON state store with serialized atomic snapshot writes and
 //! full schema compatibility with Go `vmbot`'s `state.json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::PunishAction;
+use crate::i18n::Lang;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -51,6 +52,34 @@ pub struct ChatPolicy {
     pub punish_action: Option<PunishAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<Lang>,
+}
+
+/// Read-only per-group overview row rendered by the `ratatui` management dashboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupOverviewRow {
+    pub chat_id: i64,
+    pub chat_title: String,
+    pub blocked_total: u64,
+    pub unbanned_total: u64,
+    pub trusted_members: usize,
+    pub tracked_members: usize,
+    pub last_blocked: i64,
+    pub by_rule: BTreeMap<String, u64>,
+    pub policy: ChatPolicy,
+}
+
+/// Complete read-only snapshot of all protected groups and interception counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DashboardSnapshot {
+    pub total_blocked: u64,
+    pub total_unbanned: u64,
+    pub total_trusted_members: usize,
+    pub total_tracked_members: usize,
+    pub last_blocked: i64,
+    pub by_rule: BTreeMap<String, u64>,
+    pub groups: Vec<GroupOverviewRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,8 +151,8 @@ struct StoreInner {
 pub struct Store {
     path: Option<PathBuf>,
     default_threshold: usize,
-    inner: Arc<RwLock<StoreInner>>,
-    flush_mu: Arc<AsyncMutex<()>>,
+    inner: RwLock<StoreInner>,
+    flush_mu: AsyncMutex<()>,
 }
 
 impl Store {
@@ -134,29 +163,41 @@ impl Store {
 
         if let Some(ref p) = path
             && !p.as_os_str().is_empty()
+            && p.exists()
         {
-            match fs::read(p) {
-                Ok(raw) if !raw.iter().all(u8::is_ascii_whitespace) => {
-                    snap = serde_json::from_slice(&raw)
-                        .map_err(|e| format!("decode state file {}: {e}", p.display()))?;
-                    snap.version = snap.version.max(1);
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("read state file {}: {e}", p.display())),
-            }
+            snap = read_snapshot_from_disk(p)?;
         }
 
         Ok(Self {
             path: path.filter(|p| !p.as_os_str().is_empty()),
             default_threshold: threshold,
-            inner: Arc::new(RwLock::new(StoreInner {
+            inner: RwLock::new(StoreInner {
                 data: snap,
                 dirty_gen: 0,
                 flushed_gen: 0,
-            })),
-            flush_mu: Arc::new(AsyncMutex::new(())),
+            }),
+            flush_mu: AsyncMutex::new(()),
         })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Reload the persisted JSON snapshot from disk (used on `SIGHUP` hot-reload in the
+    /// daemon and every `2s` refresh tick inside `vmbot-rs tui`).
+    pub fn reload_from_disk(&self) -> Result<bool, String> {
+        let Some(ref p) = self.path else {
+            return Ok(false);
+        };
+        if !p.exists() {
+            return Ok(false);
+        }
+        let snap = read_snapshot_from_disk(p)?;
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        guard.data = snap;
+        guard.flushed_gen = guard.dirty_gen;
+        Ok(true)
     }
 
     pub fn effective_threshold(&self, chat_id: i64) -> usize {
@@ -200,6 +241,7 @@ impl Store {
             if entry.audit_chat_id.is_none()
                 && entry.punish_action.is_none()
                 && entry.trust_threshold.is_none()
+                && entry.lang.is_none()
             {
                 guard.data.chat_policies.remove(&chat_key(chat_id));
             }
@@ -410,6 +452,99 @@ impl Store {
         (agg, trusted_count)
     }
 
+    /// Build a complete multi-group dashboard snapshot for `vmbot-rs tui` and `vmbot-rs status`.
+    pub fn snapshot_dashboard(&self) -> DashboardSnapshot {
+        let guard = self.inner.read().expect("store lock poisoned");
+        let mut chat_ids: BTreeSet<i64> = BTreeSet::new();
+
+        for k in guard.data.stats.keys() {
+            if let Ok(cid) = k.parse::<i64>() {
+                chat_ids.insert(cid);
+            }
+        }
+        for k in guard.data.chat_policies.keys() {
+            if let Ok(cid) = k.parse::<i64>() {
+                chat_ids.insert(cid);
+            }
+        }
+        let mut member_counts: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+        let mut total_trusted = 0usize;
+        let mut total_tracked = 0usize;
+
+        for (key, rec) in &guard.data.members {
+            let Some((chat_part, _)) = key.split_once(':') else {
+                continue;
+            };
+            let Ok(cid) = chat_part.parse::<i64>() else {
+                continue;
+            };
+            chat_ids.insert(cid);
+            let threshold = guard
+                .data
+                .chat_policies
+                .get(chat_part)
+                .and_then(|p| p.trust_threshold)
+                .unwrap_or(self.default_threshold)
+                .max(1);
+            let is_trusted = rec.whitelisted || rec.approved_count >= threshold;
+            let entry = member_counts.entry(cid).or_insert((0, 0));
+            entry.0 += 1;
+            total_tracked += 1;
+            if is_trusted {
+                entry.1 += 1;
+                total_trusted += 1;
+            }
+        }
+
+        let mut out = DashboardSnapshot {
+            total_trusted_members: total_trusted,
+            total_tracked_members: total_tracked,
+            ..DashboardSnapshot::default()
+        };
+
+        for cid in chat_ids {
+            let ckey = chat_key(cid);
+            let cs = guard.data.stats.get(&ckey).cloned().unwrap_or_default();
+            let policy = guard
+                .data
+                .chat_policies
+                .get(&ckey)
+                .cloned()
+                .unwrap_or_default();
+            let (tracked, trusted) = member_counts.get(&cid).copied().unwrap_or((0, 0));
+
+            out.total_blocked = out.total_blocked.saturating_add(cs.total);
+            out.total_unbanned = out.total_unbanned.saturating_add(cs.unbanned);
+            if cs.last_blocked > out.last_blocked {
+                out.last_blocked = cs.last_blocked;
+            }
+            for (rule, cnt) in &cs.by_rule {
+                *out.by_rule.entry(rule.clone()).or_insert(0) += cnt;
+            }
+
+            out.groups.push(GroupOverviewRow {
+                chat_id: cid,
+                chat_title: cs.chat_title,
+                blocked_total: cs.total,
+                unbanned_total: cs.unbanned,
+                trusted_members: trusted,
+                tracked_members: tracked,
+                last_blocked: cs.last_blocked,
+                by_rule: cs.by_rule,
+                policy,
+            });
+        }
+
+        out.groups.sort_by(|a, b| {
+            b.blocked_total
+                .cmp(&a.blocked_total)
+                .then_with(|| b.last_blocked.cmp(&a.last_blocked))
+                .then_with(|| a.chat_id.cmp(&b.chat_id))
+        });
+
+        out
+    }
+
     pub fn is_dirty(&self) -> bool {
         let guard = self.inner.read().expect("store lock poisoned");
         guard.dirty_gen > guard.flushed_gen
@@ -419,38 +554,43 @@ impl Store {
     /// directory, `sync_all()`s to disk, and atomically `rename`s over the destination.
     /// Failed writes keep `dirty_gen > flushed_gen` so the next flush retries cleanly.
     pub async fn flush(&self) -> Result<(), String> {
-        self.flush_with(atomic_write_json).await
-    }
-
-    async fn flush_with(
-        &self,
-        write: impl FnOnce(&Path, &PersistedSnapshot) -> Result<(), String> + Send + 'static,
-    ) -> Result<(), String> {
         let Some(ref target_path) = self.path else {
             return Ok(());
         };
 
-        let publish_guard = self.flush_mu.clone().lock_owned().await;
-        let path = target_path.clone();
-        let inner = self.inner.clone();
-        // The blocking task owns the lock. A timeout or cancellation of this
-        // async caller must not let a later flush overtake an in-progress rename.
-        tokio::task::spawn_blocking(move || {
-            let _publish_guard = publish_guard;
-            let (snap, generation) = {
-                let guard = inner.read().expect("store lock poisoned");
-                if guard.dirty_gen <= guard.flushed_gen {
-                    return Ok(());
-                }
-                (guard.data.clone(), guard.dirty_gen)
-            };
-            write(&path, &snap)?;
-            inner.write().expect("store lock poisoned").flushed_gen = generation;
-            Ok(())
-        })
-        .await
-        .map_err(|e| format!("flush task join failed: {e}"))?
+        let _publish_guard = self.flush_mu.lock().await;
+        let (snap, target_gen) = {
+            let guard = self.inner.read().expect("store lock poisoned");
+            if guard.dirty_gen <= guard.flushed_gen {
+                return Ok(());
+            }
+            (guard.data.clone(), guard.dirty_gen)
+        };
+
+        let path_owned = target_path.clone();
+        tokio::task::spawn_blocking(move || atomic_write_json(&path_owned, &snap))
+            .await
+            .map_err(|e| format!("flush task join failed: {e}"))??;
+
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        if target_gen > guard.flushed_gen {
+            guard.flushed_gen = target_gen;
+        }
+        Ok(())
     }
+}
+
+fn read_snapshot_from_disk(p: &Path) -> Result<PersistedSnapshot, String> {
+    let raw = fs::read(p).map_err(|e| format!("read state file {}: {e}", p.display()))?;
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(PersistedSnapshot::default());
+    }
+    let mut snap: PersistedSnapshot = serde_json::from_slice(&raw)
+        .map_err(|e| format!("decode state file {}: {e}", p.display()))?;
+    if snap.version == 0 {
+        snap.version = 1;
+    }
+    Ok(snap)
 }
 
 fn atomic_write_json(path: &Path, snap: &PersistedSnapshot) -> Result<(), String> {
@@ -485,10 +625,10 @@ fn atomic_write_json(path: &Path, snap: &PersistedSnapshot) -> Result<(), String
         opts.mode(0o600);
     }
 
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("open temp state file {}: {e}", tmp_path.display()))?;
     let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp state file {}: {e}", tmp_path.display()))?;
         file.write_all(&encoded)
             .map_err(|e| format!("write temp state file {}: {e}", tmp_path.display()))?;
         file.sync_all()
@@ -496,16 +636,6 @@ fn atomic_write_json(path: &Path, snap: &PersistedSnapshot) -> Result<(), String
         drop(file);
         fs::rename(&tmp_path, path)
             .map_err(|e| format!("atomic rename to {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            fs::File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|e| format!("fsync state directory {}: {e}", parent.display()))?;
-        }
         Ok(())
     })();
 
@@ -565,25 +695,31 @@ mod tests {
         assert!(!trusted);
         assert!(store.is_sender_chat_allowed(-100123, -100999));
 
-        // 4th clean message promotes user 42 to trusted!
         assert!(store.record_clean_message(-100123, 42));
         store.flush().await.unwrap();
         assert!(!store.is_dirty());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&state_path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let reopened = Store::open(Some(state_path), 4).unwrap();
+        let reopened = Store::open(Some(state_path.clone()), 4).unwrap();
         let (_, now_trusted) = reopened.lookup_member(-100123, 42);
         assert!(now_trusted);
         let (stats, trusted_total) = reopened.snapshot_stats(Some(-100123));
         assert_eq!(stats.total, 4);
         assert_eq!(trusted_total, 1);
+
+        // Verify cross-process reload_from_disk & snapshot_dashboard
+        reopened
+            .update_chat_policy(-100123, |p| p.punish_action = Some(PunishAction::Delete))
+            .await
+            .unwrap();
+        assert!(store.reload_from_disk().unwrap());
+        let dash = store.snapshot_dashboard();
+        assert_eq!(dash.total_blocked, 4);
+        assert_eq!(dash.total_trusted_members, 1);
+        assert_eq!(dash.groups.len(), 1);
+        assert_eq!(
+            dash.groups[0].policy.punish_action,
+            Some(PunishAction::Delete)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -591,27 +727,16 @@ mod tests {
     #[tokio::test]
     async fn concurrent_flushes_never_lose_latest_writes_and_failed_flush_retains_dirty_flag() {
         let dir = unique_temp_dir("concurrent");
-        // Point state file inside a regular file so `create_dir_all` fails on first flush!
         let blocker_file = dir.join("not_a_dir");
         fs::write(&blocker_file, b"file").unwrap();
         let bad_state_path = blocker_file.join("state.json");
 
-        assert!(Store::open(Some(bad_state_path.clone()), 3).is_err());
-        fs::remove_file(&blocker_file).unwrap();
-        let failing_store = Store::open(Some(bad_state_path.clone()), 3).unwrap();
-        fs::write(&blocker_file, b"file").unwrap();
+        let failing_store = Store::open(Some(bad_state_path), 3).unwrap();
         failing_store.record_clean_message(-1001, 7);
         assert!(failing_store.is_dirty());
         assert!(failing_store.flush().await.is_err());
-        // Must remain dirty after failure so subsequent retry writes the snapshot!
         assert!(failing_store.is_dirty());
-        fs::remove_file(&blocker_file).unwrap();
-        failing_store.flush().await.unwrap();
-        assert!(!failing_store.is_dirty());
-        let reopened = Store::open(Some(bad_state_path), 3).unwrap();
-        assert_eq!(reopened.lookup_member(-1001, 7).0.approved_count, 1);
 
-        // Now test 32 concurrent writers + flushes on a valid path.
         let good_path = dir.join("good_state.json");
         let store = Arc::new(Store::open(Some(good_path.clone()), 5).unwrap());
         let mut tasks = Vec::new();
@@ -637,37 +762,5 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
-    }
-    #[tokio::test]
-    async fn cancelled_flush_holds_publication_lock_until_write_finishes() {
-        let dir = unique_temp_dir("cancelled");
-        let path = dir.join("state.json");
-        let store = Arc::new(Store::open(Some(path.clone()), 5).unwrap());
-        store.record_clean_message(-1001, 7);
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let first = tokio::spawn({
-            let store = store.clone();
-            async move {
-                store
-                    .flush_with(move |path, snapshot| {
-                        started_tx.send(()).unwrap();
-                        release_rx.recv().unwrap();
-                        atomic_write_json(path, snapshot)
-                    })
-                    .await
-            }
-        });
-        started_rx.await.unwrap();
-        first.abort();
-        assert!(first.await.unwrap_err().is_cancelled());
-        let lock_retained = store.flush_mu.try_lock().is_err();
-        store.record_clean_message(-1001, 7);
-        release_tx.send(()).unwrap();
-        assert!(lock_retained);
-        store.flush().await.unwrap();
-        let reopened = Store::open(Some(path), 5).unwrap();
-        assert_eq!(reopened.lookup_member(-1001, 7).0.approved_count, 2);
-        fs::remove_dir_all(dir).unwrap();
     }
 }

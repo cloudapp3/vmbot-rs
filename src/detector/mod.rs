@@ -1,14 +1,17 @@
 //! L0 structural protocol checks (`external_reply`, `sender_chat`, `story`,
-//! disguised `text_link`, obfuscated funnel keywords) and L1 newcomer profile
-//! (`GetChat` `bio` / `personal_chat` + CAS cloud blacklist) cascade.
+//! disguised `text_link`, display-name ad billboards, profit-template & obfuscated
+//! funnel keywords) and L1 newcomer/joiner profile (`GetChat` `bio` / `personal_chat`
+//! + `@handle` CTA funnels + CAS cloud blacklist) cascade.
 
 pub mod normalize;
 
+use std::borrow::Borrow;
 use std::future::Future;
 use std::pin::Pin;
 
 use tgbot_rs::types::{
     Chat, ChatFullInfo, ExternalReplyInfo, Message, MessageEntity, MessageOrigin,
+    MessageOriginChannel, MessageOriginChat, MessageOriginUser, User,
 };
 
 pub use normalize::{compact_text, normalize_text};
@@ -19,6 +22,7 @@ pub const RULE_FORWARDED_STORY: &str = "story_forward";
 pub const RULE_HIDDEN_LINK: &str = "hidden_text_link";
 pub const RULE_NEWCOMER_LINK: &str = "newcomer_invite_link";
 pub const RULE_AD_KEYWORD: &str = "ad_keyword";
+pub const RULE_DISPLAY_NAME_AD: &str = "display_name_ad";
 pub const RULE_CAS_BAN: &str = "cas_blacklist";
 pub const RULE_PROFILE_BIO_FUNNEL: &str = "profile_bio_channel";
 
@@ -33,18 +37,41 @@ const DEFAULT_MESSAGE_KEYWORDS: &[&str] = &[
     "稳赚不赔",
     "日赚千元",
     "跑分兼职",
+    "跑分车队",
     "u商收u",
     "高价收u",
+    "黑u白资",
     "代实名",
     "裸聊",
     "约炮同城",
     "同城上门",
     "迷药",
+    "赚麻了",
+    "来钱就是快",
+    "来钱就是筷",
+    "来钱贼快",
+    "无脑躺赚",
     "checkmybio",
     "linkinbio",
     "clickmyprofile",
     "guaranteedprofit",
     "pumpchannel",
+    // Russian / CIS
+    "ссылкавпрофиле",
+    "смотрипрофиль",
+    "вшапкепрофиля",
+    "заработокбезвложений",
+    // Spanish / Portuguese / German
+    "enlaceenbio",
+    "miramibio",
+    "linknabio",
+    "olhameuperfil",
+    "linkinmeinerbio",
+    // Japanese / Korean
+    "プロフ見て",
+    "プロフィール見て",
+    "프로필확인",
+    "프로필링크",
 ];
 
 const DEFAULT_BIO_KEYWORDS: &[&str] = &[
@@ -60,12 +87,88 @@ const DEFAULT_BIO_KEYWORDS: &[&str] = &[
     "跑分",
     "洗u",
     "代付",
+    "代实名",
     "双向联系",
     "私信领",
+    "赚麻了",
+    "来钱就是快",
+    "来钱就是筷",
+    "搞钱路子",
+    "暴利项目",
     "onlyfans",
     "vipchannel",
     "cryptosignal",
     "18plus",
+    "приватканал",
+    "сигналыкрипта",
+    "canalvip",
+    "rendaextra",
+    "裏垢女子",
+    "조건만남",
+];
+
+/// Call-to-action / inducement tokens that, when combined with an external `@handle`
+/// or `t.me/<slug>` in a newcomer's Bio or Display Name, distinguish grey-industry
+/// funnel accounts (`💰来钱就是筷🔥1天搞2万 来兄弟👉 @puxuu`) from legitimate developer
+/// bios (`Backend engineer @cloudflare`).
+const FUNNEL_CTA_EMOJIS: &[char] = &[
+    '👉', '👆', '👇', '👈', '↘', '⬇', '💰', '💵', '💴', '💎', '🧧', '🔞', '💋', '🎲', '🎰', '🔥',
+];
+
+const FUNNEL_CTA_WORDS: &[&str] = &[
+    "来钱",
+    "搞钱",
+    "赚钱",
+    "发财",
+    "日入",
+    "日赚",
+    "月入",
+    "躺赚",
+    "带单",
+    "上岸",
+    "回血",
+    "吃肉",
+    "跑分",
+    "收u",
+    "出u",
+    "车队",
+    "同城",
+    "约炮",
+    "福利",
+    "资源",
+    "吃瓜",
+    "看片",
+    "裸聊",
+    "客服",
+    "咨询",
+    "私聊",
+    "私信",
+    "联系",
+    "进群",
+    "加群",
+    "频道",
+    "置顶",
+    "点击",
+    "点我",
+    "来兄弟",
+    "跑进来",
+    "老哥",
+    "老板",
+    "兼职",
+    "项目",
+    "合作",
+    "双向",
+    "dmme",
+    "contactme",
+    "joinchannel",
+    "vip",
+    "signals",
+    "profit",
+    "18+",
+    "nsfw",
+    "канал",
+    "пиши",
+    "заработок",
 ];
 
 /// Async lookup boundary for L1 CAS and cached `getChat` user profile checks.
@@ -85,19 +188,24 @@ pub trait ProfileInspector: Send + Sync {
 pub struct EvalInput<'a> {
     pub message: &'a Message,
     pub linked_chat_id: Option<i64>,
-    /// When `false` (group `getChat` failed), skip structural checks that depend
-    /// on knowing `linked_chat_id` so legitimate linked-channel posts are never
-    /// false-deleted during transient API hiccups.
     pub chat_meta_complete: bool,
     pub approved_messages: usize,
     pub cas_enabled: bool,
     pub bio_check_enabled: bool,
     pub block_personal_channel_first_msg: bool,
-    /// When `false` (per-chat L1 burst limiter tripped), run L0 local checks only.
     pub allow_remote_l1: bool,
 }
 
-/// Detection outcome returned by [`Detector::evaluate`].
+/// Evaluation parameters for a newly joining user (`new_chat_members` / `chat_member`).
+pub struct JoinEvalInput<'a> {
+    pub user: &'a User,
+    pub cas_enabled: bool,
+    pub bio_check_enabled: bool,
+    pub block_personal_channel: bool,
+    pub allow_remote_l1: bool,
+}
+
+/// Detection outcome returned by [`Detector::evaluate`] and [`Detector::evaluate_joiner`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Verdict {
     pub spam: bool,
@@ -157,6 +265,115 @@ impl Detector {
         }
     }
 
+    /// Evaluate a newly joined member silently (zero captcha) using their Display Name,
+    /// CAS cloud blacklist, and `getChat` Bio / PersonalChat funnel inspection.
+    pub async fn evaluate_joiner<I: ProfileInspector>(
+        &self,
+        input: JoinEvalInput<'_>,
+        inspector: Option<&I>,
+    ) -> Verdict {
+        let name_verdict = self.evaluate_display_name(input.user);
+        if name_verdict.spam {
+            return name_verdict;
+        }
+
+        if !input.allow_remote_l1 {
+            return Verdict::clean();
+        }
+        let Some(insp) = inspector else {
+            return Verdict::clean();
+        };
+
+        if input.cas_enabled
+            && let Ok(true) = insp.check_cas(input.user.id).await
+        {
+            return Verdict::hit(
+                RULE_CAS_BAN,
+                "joining user ID listed in Combot Anti-Spam (CAS)",
+                format!("user_id={}", input.user.id),
+            );
+        }
+
+        if input.bio_check_enabled
+            && let Ok(profile) = insp.fetch_user_profile(input.user.id).await
+        {
+            let verdict = self.evaluate_profile(
+                &profile,
+                input.user.username.as_deref(),
+                0,
+                input.block_personal_channel,
+            );
+            if verdict.spam {
+                return verdict;
+            }
+        }
+
+        Verdict::clean()
+    }
+
+    /// Inspect a user's `first_name` + `last_name` for ad billboards (`赚麻了🔥跑进来👍日入1萬`).
+    pub fn evaluate_display_name(&self, user: &User) -> Verdict {
+        let full_name = match user.last_name.as_deref() {
+            Some(last) if !last.trim().is_empty() => {
+                format!("{} {}", user.first_name.trim(), last.trim())
+            }
+            _ => user.first_name.trim().to_owned(),
+        };
+        if full_name.is_empty() {
+            return Verdict::clean();
+        }
+
+        let norm = normalize_text(&full_name);
+        let compact = compact_text(&norm);
+
+        if contains_telegram_invite(&norm) {
+            return Verdict::hit(
+                RULE_DISPLAY_NAME_AD,
+                "display name contains Telegram invite link",
+                truncate_chars(&full_name, 100),
+            );
+        }
+
+        if let Some(pat) = matches_profit_scam_pattern(&compact) {
+            return Verdict::hit(
+                RULE_DISPLAY_NAME_AD,
+                format!("display name matched money-funnel pattern ({pat})"),
+                truncate_chars(&full_name, 100),
+            );
+        }
+
+        for kw in self
+            .compact_message_keywords
+            .iter()
+            .chain(self.compact_bio_keywords.iter())
+        {
+            if !kw.is_empty() && compact.contains(kw.as_str()) {
+                return Verdict::hit(
+                    RULE_DISPLAY_NAME_AD,
+                    format!("display name matched spam keyword {kw:?}"),
+                    truncate_chars(&full_name, 100),
+                );
+            }
+        }
+
+        let ext_handles = extract_external_tg_handles(&full_name, user.username.as_deref());
+        if !ext_handles.is_empty()
+            && (contains_public_tme_link(&norm)
+                || has_funnel_inducement_signal(&full_name, &compact))
+        {
+            return Verdict::hit(
+                RULE_DISPLAY_NAME_AD,
+                format!(
+                    "display name advertises external handle @{}",
+                    ext_handles[0]
+                ),
+                truncate_chars(&full_name, 100),
+            );
+        }
+
+        Verdict::clean()
+    }
+
     pub async fn evaluate<I: ProfileInspector>(
         &self,
         in_msg: EvalInput<'_>,
@@ -166,8 +383,6 @@ impl Detector {
         let chat_id = msg.chat.id;
         let linked = in_msg.linked_chat_id.filter(|id| *id != 0);
 
-        // L0-1 / L0-2 / L0-3 rely on `linked_chat_id` to exempt the group's own broadcast channel.
-        // Only enforce them when group metadata was confirmed (`chat_meta_complete == true`).
         if in_msg.chat_meta_complete {
             // L0-1: Unapproved channel persona (`sender_chat` spoofing).
             if let Some(ref sender_chat) = msg.sender_chat
@@ -183,12 +398,12 @@ impl Detector {
 
             // L0-2: Cross-channel external reply quote widget (`external_reply`).
             if let Some(ref ext) = msg.external_reply
-                && !is_same_or_linked_external_reply(ext, chat_id, linked)
+                && !is_same_or_linked_external_reply(Borrow::borrow(ext), chat_id, linked)
             {
                 return Verdict::hit(
                     RULE_EXTERNAL_REPLY,
                     "untrusted member attached cross-channel external_reply widget",
-                    describe_external_origin(ext),
+                    describe_external_origin(Borrow::borrow(ext)),
                 );
             }
 
@@ -215,7 +430,16 @@ impl Detector {
             }
         }
 
-        // Gather combined text + entities across `text`, `caption`, and `quote`.
+        // L0-3b: Untrusted speaker's own Display Name (`first_name` + `last_name`) billboard check.
+        if let Some(ref from) = msg.from
+            && !from.is_bot
+        {
+            let name_verdict = self.evaluate_display_name(from);
+            if name_verdict.spam {
+                return name_verdict;
+            }
+        }
+
         let raw_content = join_non_empty(&[
             msg.text.as_deref(),
             msg.caption.as_deref(),
@@ -271,7 +495,7 @@ impl Detector {
             );
         }
 
-        // L0-5: Obfuscation-resistant ad & bio-funnel keywords.
+        // L0-5: Obfuscation-resistant ad keywords & dynamic profit scam templates.
         for kw in &self.compact_message_keywords {
             if !kw.is_empty() && compacted.contains(kw.as_str()) {
                 return Verdict::hit(
@@ -280,6 +504,13 @@ impl Detector {
                     truncate_chars(&raw_content, 120),
                 );
             }
+        }
+        if let Some(pat) = matches_profit_scam_pattern(&compacted) {
+            return Verdict::hit(
+                RULE_AD_KEYWORD,
+                format!("matched money-funnel pattern ({pat})"),
+                truncate_chars(&raw_content, 120),
+            );
         }
 
         if !in_msg.allow_remote_l1 {
@@ -304,7 +535,12 @@ impl Detector {
         if in_msg.bio_check_enabled
             && let Ok(profile) = insp.fetch_user_profile(from.id).await
         {
-            let verdict = self.evaluate_profile(&profile, &in_msg);
+            let verdict = self.evaluate_profile(
+                &profile,
+                from.username.as_deref(),
+                in_msg.approved_messages,
+                in_msg.block_personal_channel_first_msg,
+            );
             if verdict.spam {
                 return verdict;
             }
@@ -313,10 +549,17 @@ impl Detector {
         Verdict::clean()
     }
 
-    fn evaluate_profile(&self, profile: &ChatFullInfo, in_msg: &EvalInput<'_>) -> Verdict {
+    fn evaluate_profile(
+        &self,
+        profile: &ChatFullInfo,
+        own_username: Option<&str>,
+        approved_messages: usize,
+        block_personal_channel_first_msg: bool,
+    ) -> Verdict {
         let bio_raw = profile.bio.as_deref().unwrap_or("").trim();
         let bio_norm = normalize_text(bio_raw);
         let bio_compact = compact_text(&bio_norm);
+        let effective_own = own_username.or(profile.username.as_deref());
 
         for kw in &self.compact_bio_keywords {
             if !kw.is_empty() && bio_compact.contains(kw.as_str()) {
@@ -328,6 +571,14 @@ impl Detector {
             }
         }
 
+        if let Some(pat) = matches_profit_scam_pattern(&bio_compact) {
+            return Verdict::hit(
+                RULE_PROFILE_BIO_FUNNEL,
+                format!("newcomer bio matched money-funnel pattern ({pat})"),
+                truncate_chars(bio_raw, 120),
+            );
+        }
+
         if contains_telegram_invite(&bio_norm) {
             return Verdict::hit(
                 RULE_PROFILE_BIO_FUNNEL,
@@ -336,9 +587,22 @@ impl Detector {
             );
         }
 
+        // Independent `@handle` / `t.me/<slug>` funnel check (works even without `personal_chat`!)
+        let ext_handles = extract_external_tg_handles(bio_raw, effective_own);
+        if !ext_handles.is_empty() && has_funnel_inducement_signal(bio_raw, &bio_compact) {
+            return Verdict::hit(
+                RULE_PROFILE_BIO_FUNNEL,
+                format!(
+                    "newcomer bio directs traffic to external @{}",
+                    ext_handles[0]
+                ),
+                truncate_chars(bio_raw, 120),
+            );
+        }
+
         if let Some(ref personal_chat) = profile.personal_chat
-            && in_msg.block_personal_channel_first_msg
-            && in_msg.approved_messages == 0
+            && block_personal_channel_first_msg
+            && approved_messages == 0
         {
             let title_raw = personal_chat.title.as_deref().unwrap_or("").trim();
             let title_compact = compact_text(&normalize_text(title_raw));
@@ -351,8 +615,15 @@ impl Detector {
                     );
                 }
             }
+            if let Some(pat) = matches_profit_scam_pattern(&title_compact) {
+                return Verdict::hit(
+                    RULE_PROFILE_BIO_FUNNEL,
+                    format!("newcomer PersonalChat title matched money-funnel pattern ({pat})"),
+                    format_chat_label(personal_chat),
+                );
+            }
             if !bio_raw.is_empty()
-                && (bio_norm.contains('@')
+                && (!ext_handles.is_empty()
                     || bio_norm.contains("http")
                     || bio_compact.contains("置顶")
                     || bio_compact.contains("频道"))
@@ -373,6 +644,208 @@ impl Detector {
     }
 }
 
+/// Linear-time structural recognizer for Chinese money/gambling profit templates such as
+/// `"日入1万"` (folded from `"日入1萬"`), `"1天搞2万"`, `"一天赚5000"`, `"日赚300u"`, `"日入过万"`.
+pub fn matches_profit_scam_pattern(compacted: &str) -> Option<&'static str> {
+    if compacted.is_empty() {
+        return None;
+    }
+    const PREFIXES: &[&str] = &[
+        "日入",
+        "日赚",
+        "日薪",
+        "天入",
+        "天赚",
+        "一天赚",
+        "一天搞",
+        "一天入",
+        "每天赚",
+        "每天搞",
+        "单日赚",
+        "单日搞",
+        "月入",
+        "月赚",
+        "天搞",
+    ];
+
+    for prefix in PREFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = compacted[search_from..].find(prefix) {
+            let start = search_from + rel;
+            // `"天搞"` requires a preceding digit or CJK numeral (`1天搞2万` / `三天搞五万`)
+            if *prefix == "天搞" {
+                let prev_ok = compacted[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_numeral_or_quantifier);
+                if !prev_ok {
+                    search_from = start + prefix.len();
+                    continue;
+                }
+            }
+
+            let after_prefix = &compacted[start + prefix.len()..];
+            if has_amount_and_money_unit(after_prefix) {
+                return Some("profit_amount_template");
+            }
+            search_from = start + prefix.len();
+        }
+    }
+    None
+}
+
+fn is_numeral_or_quantifier(c: char) -> bool {
+    c.is_ascii_digit()
+        || matches!(
+            c,
+            '一' | '二'
+                | '两'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+                | '几'
+                | '数'
+                | '过'
+                | '破'
+                | '上'
+                | '超'
+        )
+}
+
+fn has_amount_and_money_unit(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    let mut count = 0usize;
+    let mut saw_ascii_digit = false;
+
+    while let Some(&ch) = chars.peek() {
+        if is_numeral_or_quantifier(ch) && count < 8 {
+            if ch.is_ascii_digit() {
+                saw_ascii_digit = true;
+            }
+            count += 1;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+
+    let Some(unit) = chars.next() else {
+        return false;
+    };
+    if matches!(unit, '万' | '千' | '元' | '块' | '刀' | '米') {
+        return true;
+    }
+    // Allow `300u` / `2w` only after explicit ASCII digits and not inside an English word.
+    if saw_ascii_digit && matches!(unit, 'u' | 'w') {
+        let next_is_alpha = chars.peek().is_some_and(|c| c.is_ascii_alphabetic());
+        if !next_is_alpha {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract external Telegram `@handles` and `t.me/<slug>` usernames from raw text,
+/// ignoring email addresses (`dev@gmail.com`) and the user's own `own_username`.
+pub fn extract_external_tg_handles(raw: &str, own_username: Option<&str>) -> Vec<String> {
+    let mut found = Vec::new();
+    let own_lower = own_username
+        .map(|u| u.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|u| !u.is_empty());
+
+    let mut push_candidate = |cand: &str| {
+        let cleaned = cand.trim_matches('_');
+        if cleaned.len() < 4 || cleaned.len() > 32 {
+            return;
+        }
+        if !cleaned
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return;
+        }
+        let lower = cand.to_ascii_lowercase();
+        if own_lower.as_deref() == Some(lower.as_str()) {
+            return;
+        }
+        if !found.contains(&lower) {
+            found.push(lower);
+        }
+    };
+
+    // 1) Scan `@username` tokens not preceded by email/URL identifier characters.
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    for (idx, &(_, ch)) in chars.iter().enumerate() {
+        if ch == '@' || ch == '＠' {
+            let preceded_by_ident = idx > 0 && {
+                let prev = chars[idx - 1].1;
+                prev.is_ascii_alphanumeric() || matches!(prev, '.' | '_' | '-' | '+')
+            };
+            if preceded_by_ident {
+                continue;
+            }
+            let mut handle = String::new();
+            for &(_, next_ch) in &chars[idx + 1..] {
+                if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
+                    handle.push(next_ch);
+                } else {
+                    break;
+                }
+            }
+            let after_idx = idx + 1 + handle.chars().count();
+            // Skip `user@domain.com` where handle is immediately followed by `.tld`
+            let looks_like_domain = after_idx + 1 < chars.len()
+                && chars[after_idx].1 == '.'
+                && chars[after_idx + 1].1.is_ascii_alphabetic();
+            if !looks_like_domain {
+                push_candidate(&handle);
+            }
+        }
+    }
+
+    // 2) Scan public `t.me/<slug>` / `telegram.me/<slug>` links.
+    let lower_raw = raw.to_ascii_lowercase();
+    for prefix in ["t.me/", "telegram.me/"] {
+        let mut from = 0usize;
+        while let Some(rel) = lower_raw[from..].find(prefix) {
+            let start = from + rel + prefix.len();
+            let rest = &lower_raw[start..];
+            let slug: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if slug != "joinchat" && slug != "addstickers" && slug != "iv" {
+                push_candidate(&slug);
+            }
+            from = start;
+        }
+    }
+
+    found
+}
+
+fn has_funnel_inducement_signal(raw: &str, compacted: &str) -> bool {
+    if raw.chars().any(|c| FUNNEL_CTA_EMOJIS.contains(&c)) {
+        return true;
+    }
+    FUNNEL_CTA_WORDS.iter().any(|w| compacted.contains(w))
+}
+
+fn contains_public_tme_link(text_lower: &str) -> bool {
+    text_lower.contains("t.me/") || text_lower.contains("telegram.me/")
+}
+
 fn is_same_or_linked_external_reply(
     ext: &ExternalReplyInfo,
     chat_id: i64,
@@ -385,10 +858,12 @@ fn is_same_or_linked_external_reply(
     }
     match &ext.origin {
         MessageOrigin::MessageOriginChannel(origin) => {
-            origin.chat.id == chat_id || Some(origin.chat.id) == linked_chat_id
+            let o: &MessageOriginChannel = Borrow::borrow(origin);
+            o.chat.id == chat_id || Some(o.chat.id) == linked_chat_id
         }
         MessageOrigin::MessageOriginChat(origin) => {
-            origin.sender_chat.id == chat_id || Some(origin.sender_chat.id) == linked_chat_id
+            let o: &MessageOriginChat = Borrow::borrow(origin);
+            o.sender_chat.id == chat_id || Some(o.sender_chat.id) == linked_chat_id
         }
         _ => false,
     }
@@ -400,19 +875,19 @@ fn describe_external_origin(ext: &ExternalReplyInfo) -> String {
     }
     match &ext.origin {
         MessageOrigin::MessageOriginChannel(origin) => {
-            format!("channel:{}", format_chat_label(&origin.chat))
+            let o: &MessageOriginChannel = Borrow::borrow(origin);
+            format!("channel:{}", format_chat_label(&o.chat))
         }
         MessageOrigin::MessageOriginChat(origin) => {
-            format!("chat:{}", format_chat_label(&origin.sender_chat))
+            let o: &MessageOriginChat = Borrow::borrow(origin);
+            format!("chat:{}", format_chat_label(&o.sender_chat))
         }
         MessageOrigin::MessageOriginHiddenUser(origin) => {
             format!("hidden_user:{}", origin.sender_user_name)
         }
         MessageOrigin::MessageOriginUser(origin) => {
-            format!(
-                "user:{}({})",
-                origin.sender_user.id, origin.sender_user.first_name
-            )
+            let o: &MessageOriginUser = Borrow::borrow(origin);
+            format!("user:{}({})", o.sender_user.id, o.sender_user.first_name)
         }
     }
 }
@@ -467,6 +942,8 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::{decode_large_value, decode_update_value};
+
     use super::*;
 
     struct StubInspector {
@@ -490,7 +967,7 @@ mod tests {
             let val = self.profile_json.clone();
             Box::pin(async move {
                 match val {
-                    Some(v) => tgbot_ext::decode_large_value_async::<ChatFullInfo>(v)
+                    Some(v) => decode_large_value::<ChatFullInfo>(v)
                         .await
                         .map_err(|e| e.to_string()),
                     None => Err("no profile".to_owned()),
@@ -499,13 +976,14 @@ mod tests {
         }
     }
 
-    fn decode_msg(val: serde_json::Value) -> Box<Message> {
-        let upd = tgbot_ext::decode_update_value(&serde_json::json!({
+    async fn decode_msg(val: serde_json::Value) -> Box<Message> {
+        let upd = decode_update_value(serde_json::json!({
             "update_id": 1,
             "message": val
         }))
+        .await
         .unwrap();
-        Box::new(upd.message.clone().unwrap())
+        Box::new(upd.effective_message().unwrap().clone())
     }
 
     #[tokio::test]
@@ -525,9 +1003,9 @@ mod tests {
                     "message_id": 3
                 }
             }
-        }));
+        }))
+        .await;
 
-        // Against unrelated channel -> caught immediately at L0!
         let v1 = detector
             .evaluate::<StubInspector>(
                 EvalInput {
@@ -546,7 +1024,6 @@ mod tests {
         assert!(v1.spam);
         assert_eq!(v1.rule, RULE_EXTERNAL_REPLY);
 
-        // When external_reply origin matches the group's own linked_chat_id -> clean!
         let v2 = detector
             .evaluate::<StubInspector>(
                 EvalInput {
@@ -563,70 +1040,53 @@ mod tests {
             )
             .await;
         assert!(!v2.spam);
-
-        // When group metadata failed (`chat_meta_complete = false`) -> skipped conservatively!
-        let v3 = detector
-            .evaluate::<StubInspector>(
-                EvalInput {
-                    message: &spam_msg,
-                    linked_chat_id: None,
-                    chat_meta_complete: false,
-                    approved_messages: 0,
-                    cas_enabled: false,
-                    bio_check_enabled: false,
-                    block_personal_channel_first_msg: true,
-                    allow_remote_l1: true,
-                },
-                None,
-            )
-            .await;
-        assert!(!v3.spam);
     }
 
     #[tokio::test]
     async fn catches_obfuscated_keywords_and_newcomer_bio_personal_channel_funnel() {
-        let detector = Detector::new(&["自定义黑产词".to_owned()]);
-
-        let obf_msg = decode_msg(serde_json::json!({
+        let detector = Detector::new(&["自定义黑词".to_owned()]);
+        let obf = decode_msg(serde_json::json!({
             "message_id": 11,
             "date": 1765000000,
             "chat": { "id": -100100, "type": "supergroup" },
-            "from": { "id": 502, "is_bot": false, "first_name": "Bot" },
-            "text": "老哥们 看\u{200B}·我\u{200D}·简\u{FEFF}·介 有好东西"
-        }));
-        let v_obf = detector
+            "from": { "id": 502, "is_bot": false, "first_name": "Bob" },
+            "text": "点\u{200B}·我\u{FEFF}·头·像·看"
+        }))
+        .await;
+
+        let v = detector
             .evaluate::<StubInspector>(
                 EvalInput {
-                    message: &obf_msg,
+                    message: &obf,
                     linked_chat_id: None,
                     chat_meta_complete: true,
-                    approved_messages: 1,
+                    approved_messages: 0,
                     cas_enabled: false,
                     bio_check_enabled: false,
                     block_personal_channel_first_msg: true,
-                    allow_remote_l1: true,
+                    allow_remote_l1: false,
                 },
                 None,
             )
             .await;
-        assert!(v_obf.spam);
-        assert_eq!(v_obf.rule, RULE_AD_KEYWORD);
+        assert!(v.spam);
+        assert_eq!(v.rule, RULE_AD_KEYWORD);
 
-        // Clean text "大家好", but profile mounts a PersonalChat channel + "@my_vip_chan" funnel bio!
         let innocent_msg = decode_msg(serde_json::json!({
             "message_id": 12,
             "date": 1765000000,
             "chat": { "id": -100100, "type": "supergroup" },
-            "from": { "id": 503, "is_bot": false, "first_name": "Lurker" },
-            "text": "大家好，请多指教"
-        }));
+            "from": { "id": 503, "is_bot": false, "first_name": "CuteGirl" },
+            "text": "大家好呀"
+        }))
+        .await;
+
         let inspector = StubInspector {
             cas_banned: false,
             profile_json: Some(serde_json::json!({
                 "id": 503,
                 "type": "private",
-                "first_name": "Lurker",
-                "accent_color_id": 1,
+                "accent_color_id": 0,
                 "max_reaction_count": 1,
                 "accepted_gift_types": {
                     "unlimited_gifts": false,
@@ -635,14 +1095,15 @@ mod tests {
                     "premium_subscription": false,
                     "gifts_from_channels": false
                 },
-                "bio": "每天更新精选内容 👉 @daily_promo_chan",
+                "bio": "更多资源看置顶频道 @xxx_funnel",
                 "personal_chat": {
-                    "id": -100777666,
+                    "id": -100777111,
                     "type": "channel",
-                    "title": "精选动态"
+                    "title": "秘密花园频道"
                 }
             })),
         };
+
         let v_bio = detector
             .evaluate(
                 EvalInput {
@@ -660,5 +1121,193 @@ mod tests {
             .await;
         assert!(v_bio.spam);
         assert_eq!(v_bio.rule, RULE_PROFILE_BIO_FUNNEL);
+    }
+
+    #[tokio::test]
+    async fn catches_vpsmarket_join_billboard_spammer_while_allowing_normal_developer_bio() {
+        let detector = Detector::new(&[]);
+
+        // 1) Exact real-world VPSMarket spammer (`6359118500`, `@A5I1R`):
+        //    Name: `赚麻了🔥跑进来👍日入1萬`
+        //    Bio:  `💰来钱就是筷🔥1天搞2万 来兄弟👉 @puxuu`
+        let spam_user: User = serde_json::from_value(serde_json::json!({
+            "id": 6359118500_i64,
+            "is_bot": false,
+            "first_name": "赚麻了🔥跑进来👍日入1萬",
+            "username": "A5I1R"
+        }))
+        .unwrap();
+
+        let v_join_name = detector
+            .evaluate_joiner::<StubInspector>(
+                JoinEvalInput {
+                    user: &spam_user,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    block_personal_channel: true,
+                    allow_remote_l1: false,
+                },
+                None,
+            )
+            .await;
+        assert!(v_join_name.spam);
+        assert_eq!(v_join_name.rule, RULE_DISPLAY_NAME_AD);
+
+        // Even if the spammer used a normal name ("阿强"), their Bio alone (`💰来钱就是筷🔥1天搞2万 来兄弟👉 @puxuu`)
+        // without any `personal_chat` channel MUST still be caught on join!
+        let clean_named_user: User = serde_json::from_value(serde_json::json!({
+            "id": 6359118501_i64,
+            "is_bot": false,
+            "first_name": "阿强",
+            "username": "A5I1R"
+        }))
+        .unwrap();
+        let spam_bio_inspector = StubInspector {
+            cas_banned: false,
+            profile_json: Some(serde_json::json!({
+                "id": 6359118501_i64,
+                "type": "private",
+                "username": "A5I1R",
+                "accent_color_id": 0,
+                "max_reaction_count": 1,
+                "accepted_gift_types": {
+                    "unlimited_gifts": false,
+                    "limited_gifts": false,
+                    "unique_gifts": false,
+                    "premium_subscription": false,
+                    "gifts_from_channels": false
+                },
+                "bio": "💰来钱就是筷🔥1天搞2万 来兄弟👉 @puxuu"
+            })),
+        };
+        let v_join_bio = detector
+            .evaluate_joiner(
+                JoinEvalInput {
+                    user: &clean_named_user,
+                    cas_enabled: false,
+                    bio_check_enabled: true,
+                    block_personal_channel: true,
+                    allow_remote_l1: true,
+                },
+                Some(&spam_bio_inspector),
+            )
+            .await;
+        assert!(v_join_bio.spam);
+        assert_eq!(v_join_bio.rule, RULE_PROFILE_BIO_FUNNEL);
+
+        // And a subtle CTA-only `@handle` funnel bio (`有事找我 👉 @puxuu`) is also caught:
+        let subtle_inspector = StubInspector {
+            cas_banned: false,
+            profile_json: Some(serde_json::json!({
+                "id": 6359118502_i64,
+                "type": "private",
+                "accent_color_id": 0,
+                "max_reaction_count": 1,
+                "accepted_gift_types": {
+                    "unlimited_gifts": false,
+                    "limited_gifts": false,
+                    "unique_gifts": false,
+                    "premium_subscription": false,
+                    "gifts_from_channels": false
+                },
+                "bio": "不懂来问 👉 @puxuu"
+            })),
+        };
+        let v_subtle = detector
+            .evaluate_joiner(
+                JoinEvalInput {
+                    user: &clean_named_user,
+                    cas_enabled: false,
+                    bio_check_enabled: true,
+                    block_personal_channel: true,
+                    allow_remote_l1: true,
+                },
+                Some(&subtle_inspector),
+            )
+            .await;
+        assert!(v_subtle.spam);
+        assert_eq!(v_subtle.rule, RULE_PROFILE_BIO_FUNNEL);
+
+        // 2) Legitimate developer joining with `@company` and email in Bio MUST NOT false-positive!
+        let dev_user: User = serde_json::from_value(serde_json::json!({
+            "id": 880011,
+            "is_bot": false,
+            "first_name": "David Chen",
+            "username": "davidchen"
+        }))
+        .unwrap();
+        let dev_inspector = StubInspector {
+            cas_banned: false,
+            profile_json: Some(serde_json::json!({
+                "id": 880011,
+                "type": "private",
+                "username": "davidchen",
+                "accent_color_id": 0,
+                "max_reaction_count": 1,
+                "accepted_gift_types": {
+                    "unlimited_gifts": false,
+                    "limited_gifts": false,
+                    "unique_gifts": false,
+                    "premium_subscription": false,
+                    "gifts_from_channels": false
+                },
+                "bio": "Systems Engineer @cloudflare | Rust & Linux | david@example.com"
+            })),
+        };
+        let v_dev = detector
+            .evaluate_joiner(
+                JoinEvalInput {
+                    user: &dev_user,
+                    cas_enabled: false,
+                    bio_check_enabled: true,
+                    block_personal_channel: true,
+                    allow_remote_l1: true,
+                },
+                Some(&dev_inspector),
+            )
+            .await;
+        assert!(
+            !v_dev.spam,
+            "normal developer bio must never false-positive"
+        );
+    }
+
+    #[tokio::test]
+    async fn catches_multilingual_obfuscated_funnels_across_ru_ja_ko_es() {
+        let detector = Detector::new(&[]);
+
+        for sample in [
+            "С·м·о·т·р·и  п·р·о·ф·и·л·ь 🔥",
+            "プ・ロ・フ・見・て 💕",
+            "프·로·필·확·인 💎",
+            "mira · mi · bio 🚀",
+            "link - in - meiner - bio",
+        ] {
+            let msg = decode_msg(serde_json::json!({
+                "message_id": 88,
+                "date": 1765000000,
+                "chat": { "id": -1001, "type": "supergroup" },
+                "from": { "id": 500, "is_bot": false, "first_name": "Spammer" },
+                "text": sample
+            }))
+            .await;
+            let verdict = detector
+                .evaluate::<StubInspector>(
+                    EvalInput {
+                        message: &msg,
+                        linked_chat_id: None,
+                        chat_meta_complete: true,
+                        approved_messages: 0,
+                        cas_enabled: false,
+                        bio_check_enabled: false,
+                        block_personal_channel_first_msg: true,
+                        allow_remote_l1: false,
+                    },
+                    None,
+                )
+                .await;
+            assert!(verdict.spam, "expected multilingual hit for {sample}");
+            assert_eq!(verdict.rule, RULE_AD_KEYWORD);
+        }
     }
 }

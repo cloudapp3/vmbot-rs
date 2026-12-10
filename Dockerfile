@@ -1,8 +1,7 @@
-FROM rust:1.88-alpine AS builder
-RUN apk add --no-cache build-base git ca-certificates
+FROM rust:1.85-alpine AS builder
+RUN apk add --no-cache musl-dev git
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY src/ ./src/
+COPY . .
 RUN cargo build --release --locked
 
 FROM scratch

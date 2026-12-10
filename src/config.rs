@@ -1,10 +1,14 @@
-//! Environment-variable and CLI-flag configuration parser compatible with Go `vmbot`.
+//! Environment-variable, `.env`, subcommand (`init` / `tui` / `run` / `status`),
+//! and CLI-flag configuration parser compatible with Go `vmbot`.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::envfile::{discover_env_file, is_placeholder_token, load_dotenv_map};
+use crate::i18n::Lang;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -14,9 +18,18 @@ pub const HELP_TEXT: &str = "\
 vmbot-rs - Zero-Captcha Telegram Group Anti-Ad Bot (built on cloudapp3/tgbot-rs)
 
 USAGE:
-  vmbot-rs [OPTIONS]
+  vmbot-rs [COMMAND] [OPTIONS]
+
+COMMANDS:
+  init, setup                          5-step interactive setup wizard & 1-click systemd installer
+  tui, panel, dash                     Full-screen ratatui operations & stats management console
+  run                                  Run the bot daemon directly (default when BOT_TOKEN is set)
+  status                               Print non-interactive service & interception status summary
+  (no command)                         Auto-launches `init` in an unconfigured TTY, else runs daemon
 
 OPTIONS:
+      --env-file <PATH>                Explicit .env file path (auto-discovers ./.env or /etc/vmbot/vmbot.env)
+      --lang <CODE>                    UI & fallback Bot language: en|zh|ru|es|ja|ko|pt|de (env: DEFAULT_LANG)
   -t, --token <TOKEN>                  Telegram bot token (env: BOT_TOKEN)
       --api-url <URL>                  Custom Bot API base URL (env: BOT_API_URL)
       --audit-chat <CHAT_ID>           Default audit user/group chat ID (env: AUDIT_CHAT_ID)
@@ -28,6 +41,7 @@ OPTIONS:
       --cas <true|false>               Enable Combot Anti-Spam check (env: CAS_ENABLED, default: true)
       --cas-url <URL>                  CAS API base URL (env: CAS_BASE_URL, default: https://api.cas.chat)
       --bio-check <true|false>         Enable newcomer GetChat Bio & PersonalChat inspection (env: BIO_CHECK_ENABLED, default: true)
+      --join-check <true|false>        Enable silent join-time Display Name/CAS/Bio inspection (env: JOIN_CHECK_ENABLED, default: true)
       --block-personal-channel <BOOL>  Flag first-time speakers mounting promo PersonalChat (env: BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG, default: true)
       --extra-keywords <KW1,KW2,...>   Comma-separated extra blocked keywords (env: EXTRA_KEYWORDS)
       --public-mode <true|false>       Multi-tenant public hosted privacy mode (env: PUBLIC_MODE, default: false)
@@ -58,7 +72,9 @@ impl PunishAction {
             "ban" => Ok(Self::Ban),
             "mute" => Ok(Self::Mute),
             "delete" => Ok(Self::Delete),
-            _ => Err("unsupported punish action (want ban, mute, or delete)".to_owned()),
+            other => Err(format!(
+                "unsupported punish action {other:?} (want ban, mute, or delete)"
+            )),
         }
     }
 
@@ -67,6 +83,14 @@ impl PunishAction {
             Self::Ban => "ban",
             Self::Mute => "mute",
             Self::Delete => "delete",
+        }
+    }
+
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::Delete => Self::Mute,
+            Self::Mute => Self::Ban,
+            Self::Ban => Self::Delete,
         }
     }
 }
@@ -78,16 +102,40 @@ impl std::fmt::Display for PunishAction {
 }
 
 /// Outcome of parsing CLI arguments and environment variables.
-#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
 pub enum LoadOutcome {
-    Run(Box<Config>),
+    Run(Config),
     Help(String),
     Version(String),
 }
 
+/// Top-level CLI routing decision including interactive wizard & TUI panel modes.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum CliCommand {
+    Help(String),
+    Version(String),
+    Init {
+        env_file: Option<PathBuf>,
+        explicit_lang: Option<Lang>,
+    },
+    Tui {
+        env_file: Option<PathBuf>,
+        cfg: Option<Config>,
+        explicit_lang: Option<Lang>,
+    },
+    Status {
+        env_file: Option<PathBuf>,
+        cfg: Option<Config>,
+    },
+    Run(Config),
+}
+
 /// Complete runtime settings for `vmbot-rs`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Config {
+    pub default_lang: Lang,
     pub bot_token: String,
     pub api_url: Option<String>,
     pub audit_chat_id: i64,
@@ -99,6 +147,7 @@ pub struct Config {
     pub cas_enabled: bool,
     pub cas_base_url: String,
     pub bio_check_enabled: bool,
+    pub join_check_enabled: bool,
     pub block_personal_channel_on_first_msg: bool,
     pub extra_keywords: Vec<String>,
     pub public_mode: bool,
@@ -116,6 +165,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            default_lang: Lang::En,
             bot_token: String::new(),
             api_url: None,
             audit_chat_id: 0,
@@ -127,6 +177,7 @@ impl Default for Config {
             cas_enabled: true,
             cas_base_url: "https://api.cas.chat".to_owned(),
             bio_check_enabled: true,
+            join_check_enabled: true,
             block_personal_channel_on_first_msg: true,
             extra_keywords: Vec::new(),
             public_mode: false,
@@ -143,6 +194,185 @@ impl Default for Config {
     }
 }
 
+/// Route top-level CLI subcommands (`init`, `tui`, `run`, `status`, or auto-detect).
+pub fn resolve_cli_command<I, S, F>(
+    args: I,
+    getenv: F,
+    interactive_tty: bool,
+) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+
+    // Check `-h`/`--help` and `-V`/`--version` before reading any env or disk files.
+    for arg in &raw_args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help(HELP_TEXT.to_owned())),
+            "-V" | "--version" => {
+                return Ok(CliCommand::Version(format!("vmbot-rs v{VERSION}")));
+            }
+            _ => {}
+        }
+    }
+
+    let (explicit_env, explicit_lang, mut filtered_args) = extract_global_flags(&raw_args)?;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sub {
+        Auto,
+        Run,
+        Init,
+        Tui,
+        Status,
+    }
+
+    let sub = match filtered_args.first().map(String::as_str) {
+        Some("init" | "setup" | "wizard") => {
+            filtered_args.remove(0);
+            Sub::Init
+        }
+        Some("tui" | "panel" | "dash" | "dashboard") => {
+            filtered_args.remove(0);
+            Sub::Tui
+        }
+        Some("status") => {
+            filtered_args.remove(0);
+            Sub::Status
+        }
+        Some("run" | "serve" | "daemon") => {
+            filtered_args.remove(0);
+            Sub::Run
+        }
+        _ => Sub::Auto,
+    };
+
+    let discovered_env = discover_env_file(explicit_env.as_deref());
+    let file_map: BTreeMap<String, String> = match discovered_env.as_deref() {
+        Some(p) if p.is_file() => load_dotenv_map(p)?,
+        _ => BTreeMap::new(),
+    };
+
+    let merged_env = |key: &str| -> Option<String> {
+        if let Some(v) = non_empty(getenv(key))
+            && !(key == "BOT_TOKEN" && is_placeholder_token(&v))
+        {
+            return Some(v);
+        }
+        file_map
+            .get(key)
+            .cloned()
+            .filter(|v| !v.trim().is_empty() && !(key == "BOT_TOKEN" && is_placeholder_token(v)))
+    };
+
+    let apply_lang = |mut c: Config| {
+        if let Some(l) = explicit_lang {
+            c.default_lang = l;
+        }
+        c
+    };
+
+    match sub {
+        Sub::Init => Ok(CliCommand::Init {
+            env_file: explicit_env.or(discovered_env),
+            explicit_lang,
+        }),
+        Sub::Tui => {
+            let cfg = match Config::load(&filtered_args, merged_env) {
+                Ok(LoadOutcome::Run(c)) => Some(apply_lang(c)),
+                _ => None,
+            };
+            Ok(CliCommand::Tui {
+                env_file: explicit_env.or(discovered_env),
+                cfg,
+                explicit_lang,
+            })
+        }
+        Sub::Status => {
+            let cfg = match Config::load(&filtered_args, merged_env) {
+                Ok(LoadOutcome::Run(c)) => Some(apply_lang(c)),
+                _ => None,
+            };
+            Ok(CliCommand::Status {
+                env_file: explicit_env.or(discovered_env),
+                cfg,
+            })
+        }
+        Sub::Run => match Config::load(&filtered_args, merged_env)? {
+            LoadOutcome::Run(cfg) => Ok(CliCommand::Run(apply_lang(cfg))),
+            LoadOutcome::Help(h) => Ok(CliCommand::Help(h)),
+            LoadOutcome::Version(v) => Ok(CliCommand::Version(v)),
+        },
+        Sub::Auto => {
+            // Check if token was passed explicitly via CLI flag (`-t` / `--token`).
+            let has_token_flag = filtered_args.iter().any(|a| {
+                matches!(a.as_str(), "-t" | "-token" | "--token")
+                    || a.starts_with("-t=")
+                    || a.starts_with("-token=")
+                    || a.starts_with("--token=")
+            });
+            let has_token_env = merged_env("BOT_TOKEN").is_some();
+
+            if !has_token_flag && !has_token_env && interactive_tty {
+                return Ok(CliCommand::Init {
+                    env_file: explicit_env.or(discovered_env),
+                    explicit_lang,
+                });
+            }
+
+            match Config::load(&filtered_args, merged_env)? {
+                LoadOutcome::Run(cfg) => Ok(CliCommand::Run(apply_lang(cfg))),
+                LoadOutcome::Help(h) => Ok(CliCommand::Help(h)),
+                LoadOutcome::Version(v) => Ok(CliCommand::Version(v)),
+            }
+        }
+    }
+}
+
+type ExtractedGlobalFlags = (Option<PathBuf>, Option<Lang>, Vec<String>);
+
+fn extract_global_flags(args: &[String]) -> Result<ExtractedGlobalFlags, String> {
+    let mut env_path: Option<PathBuf> = None;
+    let mut lang_opt: Option<Lang> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--env-file" || arg == "-env-file" {
+            let val = iter
+                .next()
+                .ok_or_else(|| format!("flag {arg} requires a file path"))?;
+            env_path = Some(PathBuf::from(val.trim()));
+        } else if let Some(val) = arg
+            .strip_prefix("--env-file=")
+            .or_else(|| arg.strip_prefix("-env-file="))
+        {
+            if val.trim().is_empty() {
+                return Err("--env-file requires a non-empty path".to_owned());
+            }
+            env_path = Some(PathBuf::from(val.trim()));
+        } else if arg == "--lang" || arg == "-lang" {
+            let val = iter
+                .next()
+                .ok_or_else(|| format!("flag {arg} requires a language code"))?;
+            lang_opt = Some(Lang::parse_tag(val).ok_or_else(|| {
+                format!("unsupported language {val:?} (want en, zh, ru, es, ja, ko, pt, de)")
+            })?);
+        } else if let Some(val) = arg
+            .strip_prefix("--lang=")
+            .or_else(|| arg.strip_prefix("-lang="))
+        {
+            lang_opt = Some(Lang::parse_tag(val).ok_or_else(|| {
+                format!("unsupported language {val:?} (want en, zh, ru, es, ja, ko, pt, de)")
+            })?);
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((env_path, lang_opt, rest))
+}
+
 impl Config {
     /// Parse configuration from environment variables and CLI arguments.
     pub fn load<I, S, F>(args: I, getenv: F) -> Result<LoadOutcome, String>
@@ -152,7 +382,6 @@ impl Config {
         F: Fn(&str) -> Option<String>,
     {
         let arg_vec: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-        // Check `-h`/`--help` and `-V`/`--version` first so help works even without BOT_TOKEN.
         for arg in &arg_vec {
             match arg.as_str() {
                 "-h" | "--help" => return Ok(LoadOutcome::Help(HELP_TEXT.to_owned())),
@@ -163,10 +392,11 @@ impl Config {
             }
         }
 
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            default_lang: Lang::detect_from_env(&getenv),
+            ..Self::default()
+        };
 
-        // When launched by systemd with `StateDirectory=vmbot`, default relative state path
-        // to `$STATE_DIRECTORY/state.json` (`/var/lib/vmbot/state.json`).
         if let Some(state_dir) = non_empty(getenv("STATE_DIRECTORY")) {
             let first = state_dir.split(':').next().unwrap_or(&state_dir).trim();
             if !first.is_empty() {
@@ -183,7 +413,7 @@ impl Config {
         if let Some(v) = non_empty(getenv("AUDIT_CHAT_ID")) {
             cfg.audit_chat_id = v
                 .parse::<i64>()
-                .map_err(|_| "invalid AUDIT_CHAT_ID".to_owned())?;
+                .map_err(|e| format!("invalid AUDIT_CHAT_ID {v:?}: {e}"))?;
         }
         if let Some(v) = non_empty(getenv("OWNER_IDS")) {
             cfg.owner_ids = parse_id_set(&v)?;
@@ -194,9 +424,9 @@ impl Config {
         if let Some(v) = non_empty(getenv("TRUST_THRESHOLD")) {
             let parsed = v
                 .parse::<usize>()
-                .map_err(|_| "TRUST_THRESHOLD must be >= 1".to_owned())?;
+                .map_err(|_| format!("TRUST_THRESHOLD must be >= 1, got {v:?}"))?;
             if parsed < 1 {
-                return Err("TRUST_THRESHOLD must be >= 1".to_owned());
+                return Err(format!("TRUST_THRESHOLD must be >= 1, got {v:?}"));
             }
             cfg.trust_threshold = parsed;
         }
@@ -215,6 +445,9 @@ impl Config {
         if let Some(v) = non_empty(getenv("BIO_CHECK_ENABLED")) {
             cfg.bio_check_enabled = parse_bool(&v, "BIO_CHECK_ENABLED")?;
         }
+        if let Some(v) = non_empty(getenv("JOIN_CHECK_ENABLED")) {
+            cfg.join_check_enabled = parse_bool(&v, "JOIN_CHECK_ENABLED")?;
+        }
         if let Some(v) = non_empty(getenv("BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG")) {
             cfg.block_personal_channel_on_first_msg =
                 parse_bool(&v, "BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG")?;
@@ -231,7 +464,7 @@ impl Config {
         if let Some(v) = non_empty(getenv("PER_CHAT_RATE_LIMIT")) {
             cfg.per_chat_rate_limit = v
                 .parse::<usize>()
-                .map_err(|_| "invalid PER_CHAT_RATE_LIMIT".to_owned())?;
+                .map_err(|_| format!("invalid PER_CHAT_RATE_LIMIT {v:?}"))?;
         }
         if let Some(v) = non_empty(getenv("WEBHOOK_ADDR")) {
             cfg.webhook_addr = Some(v);
@@ -252,23 +485,22 @@ impl Config {
         if let Some(v) = non_empty(getenv("WORKERS")) {
             let parsed = v
                 .parse::<usize>()
-                .map_err(|_| "WORKERS must be >= 1".to_owned())?;
+                .map_err(|_| format!("WORKERS must be >= 1, got {v:?}"))?;
             if parsed < 1 {
-                return Err("WORKERS must be >= 1".to_owned());
+                return Err(format!("WORKERS must be >= 1, got {v:?}"));
             }
             cfg.workers = parsed;
         }
         if let Some(v) = non_empty(getenv("QUEUE_SIZE")) {
             let parsed = v
                 .parse::<usize>()
-                .map_err(|_| "QUEUE_SIZE must be >= 1".to_owned())?;
+                .map_err(|_| format!("QUEUE_SIZE must be >= 1, got {v:?}"))?;
             if parsed < 1 {
-                return Err("QUEUE_SIZE must be >= 1".to_owned());
+                return Err(format!("QUEUE_SIZE must be >= 1, got {v:?}"));
             }
             cfg.queue_size = parsed;
         }
 
-        // CLI flag overrides (accepts both `--flag val`, `--flag=val`, and single-dash `-flag val` Go style).
         let mut iter = arg_vec.into_iter();
         while let Some(raw_flag) = iter.next() {
             let (flag, inline_val) = match raw_flag.split_once('=') {
@@ -285,6 +517,12 @@ impl Config {
             };
 
             match flag.as_str() {
+                "-lang" | "--lang" => {
+                    let v = next_val(&flag)?;
+                    cfg.default_lang = Lang::parse_tag(&v).ok_or_else(|| {
+                        format!("unsupported --lang {v:?} (want en, zh, ru, es, ja, ko, pt, de)")
+                    })?;
+                }
                 "-t" | "-token" | "--token" => cfg.bot_token = next_val(&flag)?.trim().to_owned(),
                 "-api-url" | "--api-url" => {
                     let v = next_val(&flag)?;
@@ -295,7 +533,7 @@ impl Config {
                     cfg.audit_chat_id = v
                         .trim()
                         .parse::<i64>()
-                        .map_err(|_| format!("invalid {flag}"))?;
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
                 }
                 "-owners" | "--owners" => {
                     let v = next_val(&flag)?;
@@ -313,7 +551,7 @@ impl Config {
                     cfg.trust_threshold = v
                         .trim()
                         .parse::<usize>()
-                        .map_err(|_| format!("invalid {flag}"))?;
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
                 }
                 "-punish" | "--punish" => {
                     let v = next_val(&flag)?;
@@ -333,6 +571,10 @@ impl Config {
                 "-bio-check" | "--bio-check" => {
                     let v = next_val(&flag)?;
                     cfg.bio_check_enabled = parse_bool(&v, &flag)?;
+                }
+                "-join-check" | "--join-check" => {
+                    let v = next_val(&flag)?;
+                    cfg.join_check_enabled = parse_bool(&v, &flag)?;
                 }
                 "-block-personal-channel" | "--block-personal-channel" => {
                     let v = next_val(&flag)?;
@@ -355,7 +597,7 @@ impl Config {
                     cfg.per_chat_rate_limit = v
                         .trim()
                         .parse::<usize>()
-                        .map_err(|_| format!("invalid {flag}"))?;
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
                 }
                 "-webhook-addr" | "--webhook-addr" => {
                     cfg.webhook_addr = non_empty(Some(next_val(&flag)?));
@@ -380,29 +622,25 @@ impl Config {
                     cfg.workers = v
                         .trim()
                         .parse::<usize>()
-                        .map_err(|_| format!("invalid {flag}"))?;
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
                 }
                 "-queue-size" | "--queue-size" => {
                     let v = next_val(&flag)?;
                     cfg.queue_size = v
                         .trim()
                         .parse::<usize>()
-                        .map_err(|_| format!("invalid {flag}"))?;
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
                 }
-                _ => return Err("unrecognized command-line flag (see --help)".to_owned()),
+                other => return Err(format!("unrecognized flag: {other}")),
             }
         }
 
         cfg.validate()?;
-        Ok(LoadOutcome::Run(Box::new(cfg)))
-    }
-
-    pub fn redact(&self, text: &str) -> String {
-        redact_credentials(text, [&self.bot_token, &self.webhook_secret])
+        Ok(LoadOutcome::Run(cfg))
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
-        if self.bot_token.trim().is_empty() {
+        if self.bot_token.trim().is_empty() || is_placeholder_token(&self.bot_token) {
             return Err("BOT_TOKEN (or --token) is required".to_owned());
         }
         if self.trust_threshold < 1 {
@@ -417,48 +655,34 @@ impl Config {
         if self.queue_size < 1 {
             return Err("queue_size must be >= 1".to_owned());
         }
-        if self.webhook_addr.is_some() {
-            if self.webhook_secret.is_empty()
-                || self.webhook_secret.len() > 256
-                || !self
-                    .webhook_secret
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                return Err(
-                    "WEBHOOK_SECRET must contain 1–256 letters, digits, hyphens or underscores"
-                        .to_owned(),
-                );
-            }
-            if self.webhook_path == "/"
-                || self.webhook_path == "/healthz"
-                || !self.webhook_path.starts_with('/')
-                || !self
-                    .webhook_path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
-            {
-                return Err(
-                    "WEBHOOK_PATH must be a literal path distinct from / and /healthz".to_owned(),
-                );
-            }
+        if self.webhook_addr.is_some() && self.webhook_secret.trim().is_empty() {
+            return Err(
+                "WEBHOOK_SECRET (or --webhook-secret) is required when webhook mode is enabled"
+                    .to_owned(),
+            );
         }
         if self.audit_chat_id > 0 {
             self.owner_ids.insert(self.audit_chat_id);
         }
         Ok(())
     }
-}
 
-pub(crate) fn redact_credentials(text: &str, mut credentials: [&str; 2]) -> String {
-    // Redact the longer credential first if one happens to contain the other.
-    credentials.sort_unstable_by_key(|credential| std::cmp::Reverse(credential.len()));
-    credentials
-        .into_iter()
-        .filter(|credential| !credential.is_empty())
-        .fold(text.to_owned(), |out, credential| {
-            out.replace(credential, "[redacted]")
-        })
+    /// Infer the default `state.json` path even when `Config::load` could not complete.
+    pub fn fallback_state_path(env_file: Option<&Path>) -> PathBuf {
+        if let Some(p) = env_file
+            && let Ok(map) = load_dotenv_map(p)
+            && let Some(sf) = map.get("STATE_FILE")
+            && !sf.trim().is_empty()
+        {
+            return PathBuf::from(sf.trim());
+        }
+        let sys = PathBuf::from("/var/lib/vmbot/state.json");
+        if sys.exists() {
+            sys
+        } else {
+            PathBuf::from("state.json")
+        }
+    }
 }
 
 fn resolve_state_path(raw: &str, state_dir_env: Option<&str>) -> PathBuf {
@@ -483,7 +707,7 @@ fn parse_bool(raw: &str, field: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "t" | "true" | "yes" | "on" => Ok(true),
         "0" | "f" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!("invalid boolean for {field}")),
+        _ => Err(format!("invalid boolean for {field}: {raw:?}")),
     }
 }
 
@@ -492,7 +716,7 @@ fn parse_id_set(raw: &str) -> Result<HashSet<i64>, String> {
     for item in split_csv(raw) {
         let id = item
             .parse::<i64>()
-            .map_err(|_| "invalid OWNER_IDS".to_owned())?;
+            .map_err(|e| format!("invalid user ID {item:?}: {e}"))?;
         out.insert(id);
     }
     Ok(out)
@@ -516,13 +740,13 @@ pub fn parse_duration_str(raw: &str) -> Result<Duration, String> {
     while !s.is_empty() {
         let num_end = s
             .find(|c: char| !c.is_ascii_digit())
-            .ok_or_else(|| "duration missing unit (ms, s, m, h, d)".to_owned())?;
+            .ok_or_else(|| format!("duration {raw:?} missing unit (ms, s, m, h, d)"))?;
         if num_end == 0 {
-            return Err("invalid duration".to_owned());
+            return Err(format!("invalid duration {raw:?}"));
         }
         let value: u128 = s[..num_end]
             .parse()
-            .map_err(|_| "invalid number in duration".to_owned())?;
+            .map_err(|_| format!("invalid number in duration {raw:?}"))?;
         let rest = &s[num_end..];
         let unit_end = rest
             .find(|c: char| c.is_ascii_digit())
@@ -534,18 +758,17 @@ pub fn parse_duration_str(raw: &str) -> Result<Duration, String> {
             "m" => 60_000,
             "h" => 3_600_000,
             "d" => 86_400_000,
-            _ => return Err("unsupported duration unit".to_owned()),
+            _ => return Err(format!("unsupported duration unit {unit:?} in {raw:?}")),
         };
         total_millis = total_millis
             .checked_add(value.saturating_mul(factor_ms))
-            .ok_or_else(|| "duration overflow".to_owned())?;
+            .ok_or_else(|| format!("duration overflow in {raw:?}"))?;
         s = &rest[unit_end..];
     }
     if total_millis == 0 {
-        return Err("duration must be > 0".to_owned());
+        return Err(format!("duration must be > 0, got {raw:?}"));
     }
-    let millis = u64::try_from(total_millis).map_err(|_| "duration overflow".to_owned())?;
-    Ok(Duration::from_millis(millis))
+    Ok(Duration::from_millis(total_millis as u64))
 }
 
 #[cfg(test)]
@@ -565,9 +788,32 @@ mod tests {
                 assert!(!text.contains(secret_token));
                 assert!(!text.contains(secret_wh));
                 assert!(text.contains("BOT_TOKEN"));
+                assert!(text.contains("init"));
+                assert!(text.contains("tui"));
             }
-            _ => panic!("expected Help outcome"),
+            other => panic!("expected Help outcome, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unconfigured_tty_auto_routes_to_init_while_non_tty_errors() {
+        let empty_env = HashMap::<&str, &str>::new();
+        let non_existent = "--env-file=/tmp/vmbot-rs-nonexistent-test.env";
+        let cmd = resolve_cli_command(
+            [non_existent],
+            |k| empty_env.get(k).map(|v| (*v).to_owned()),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(cmd, CliCommand::Init { .. }));
+
+        let err = resolve_cli_command(
+            [non_existent],
+            |k| empty_env.get(k).map(|v| (*v).to_owned()),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("BOT_TOKEN"));
     }
 
     #[test]
@@ -600,8 +846,7 @@ mod tests {
         let err = Config::load(Vec::<String>::new(), |k| {
             env_map.get(k).map(|v| (*v).to_owned())
         })
-        .err()
-        .expect("expected webhook configuration error");
+        .unwrap_err();
         assert!(err.contains("WEBHOOK_SECRET"));
     }
 }

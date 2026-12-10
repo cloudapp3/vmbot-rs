@@ -1,4 +1,4 @@
-//! `axum` HTTP Webhook server mounting [`tgbot_ext::WebhookIngestor`] + `/healthz`.
+//! `axum` HTTP Webhook server mounting [`crate::runtime::WebhookIngestor`] + `/healthz`.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -9,27 +9,28 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
-use tgbot_ext::{
-    Application, DEFAULT_MAX_WEBHOOK_BODY_BYTES, UpdateKind, WEBHOOK_SECRET_HEADER,
-    WebhookIngestor, WebhookMode,
-};
 use tgbot_rs::Bot;
 use tgbot_rs::methods::SetWebhookParams;
 use tokio::net::TcpListener;
 use tracing::info;
 
 use crate::config::Config;
+use crate::runtime::{
+    DEFAULT_MAX_WEBHOOK_BODY_BYTES, UpdateKind, UpdateProcessor, WEBHOOK_SECRET_HEADER,
+    WebhookIngestor,
+};
 
 /// Start the `axum` webhook listener, optionally registering `setWebhook` on startup,
 /// and drain in-flight workers on `shutdown`.
-pub async fn run_webhook_server<S>(
+pub async fn run_webhook_server<P, S>(
     cfg: &Config,
     bot: &Bot,
-    app: Arc<Application>,
+    processor: Arc<P>,
     allowed: &[UpdateKind],
     shutdown: S,
 ) -> Result<(), String>
 where
+    P: UpdateProcessor,
     S: Future<Output = ()> + Send + 'static,
 {
     let addr = cfg
@@ -37,35 +38,31 @@ where
         .as_deref()
         .ok_or_else(|| "webhook_addr is empty".to_owned())?;
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("bind webhook address: {e}"))?;
-
     if let Some(ref public_url) = cfg.webhook_url {
         let allowed_names: Vec<String> = allowed.iter().map(|k| k.as_str().to_owned()).collect();
         let params = SetWebhookParams::new(public_url)
             .secret_token(&cfg.webhook_secret)
             .allowed_updates(allowed_names);
-        if !bot.set_webhook(&params).await.map_err(|e| {
-            format!(
-                "register Telegram webhook failed: {}",
-                cfg.redact(&e.to_string())
-            )
-        })? {
-            return Err("Telegram did not confirm webhook registration".to_owned());
-        }
-        info!("registered Telegram webhook");
+        bot.set_webhook(&params)
+            .await
+            .map_err(|e| format!("register telegram webhook failed: {e}"))?;
+        info!(url = %public_url, "registered telegram webhook");
     }
 
     let ingestor = Arc::new(WebhookIngestor::new(
-        app,
+        processor,
         cfg.webhook_secret.clone(),
-        WebhookMode::AckAfterEnqueue,
+        cfg.workers,
+        cfg.queue_size,
+        cfg.handler_timeout,
     ));
 
     let router = build_webhook_router(&cfg.webhook_path, ingestor.clone());
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind webhook address {addr}: {e}"))?;
 
-    info!("starting vmbot-rs webhook server");
+    info!(addr = %addr, path = %cfg.webhook_path, "starting vmbot-rs webhook server");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
@@ -102,48 +99,54 @@ async fn handle_telegram_webhook(
         Err(err) => {
             let status = StatusCode::from_u16(err.status_code())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (
-                status,
-                status
-                    .canonical_reason()
-                    .unwrap_or("Webhook rejected")
-                    .to_owned(),
-            )
+            (status, err.to_string())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tgbot_ext::{MockTransport, Outcome, filters};
+    use crate::runtime::IncomingUpdate;
 
     use super::*;
 
-    #[tokio::test]
-    async fn axum_webhook_endpoint_handles_healthz_auth_and_update_delivery() {
-        let mock = MockTransport::new();
-        let bot = Bot::with_transport("123:TEST", Arc::new(mock));
-        let received = Arc::new(AtomicUsize::new(0));
-        let received_worker = received.clone();
+    struct CountProcessor {
+        gate: Option<Arc<tokio::sync::Notify>>,
+        seen: AtomicUsize,
+    }
 
-        let app = Arc::new(
-            Application::builder(bot)
-                .handler(0, filters::messages(), move |_ctx| {
-                    let r = received_worker.clone();
-                    async move {
-                        r.fetch_add(1, Ordering::SeqCst);
-                        Ok(Outcome::Stop)
-                    }
-                })
-                .build(),
-        );
+    impl UpdateProcessor for CountProcessor {
+        fn process_update<'a>(
+            &'a self,
+            _upd: IncomingUpdate,
+        ) -> Pin<Box<dyn Future<Output = Result<(), tgbot_rs::Error>> + Send + 'a>> {
+            Box::pin(async move {
+                if let Some(ref g) = self.gate {
+                    g.notified().await;
+                }
+                self.seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn axum_webhook_endpoint_enforces_healthz_auth_and_503_backpressure() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let proc = Arc::new(CountProcessor {
+            gate: Some(gate.clone()),
+            seen: AtomicUsize::new(0),
+        });
 
         let ingestor = Arc::new(WebhookIngestor::new(
-            app,
+            proc.clone(),
             "wh_secret_123",
-            WebhookMode::AckAfterEnqueue,
+            1,
+            1,
+            Duration::from_secs(5),
         ));
         let router = build_webhook_router("/telegram/webhook", ingestor);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -175,29 +178,54 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), 401);
 
-        let ok_resp = client
+        let make_payload = |id: i64| {
+            serde_json::json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id,
+                    "date": 1765000000,
+                    "chat": { "id": -1001, "type": "supergroup" },
+                    "from": { "id": 5, "is_bot": false, "first_name": "U" },
+                    "text": "hello"
+                }
+            })
+            .to_string()
+        };
+
+        // 1st consumes worker permit; 2nd fills bounded queue (size 1); 3rd triggers HTTP 503 backpressure!
+        let r1 = client
             .post(format!("http://{addr}/telegram/webhook"))
             .header("X-Telegram-Bot-Api-Secret-Token", "wh_secret_123")
-            .header("Content-Type", "application/json")
-            .body(
-                serde_json::json!({
-                    "update_id": 77,
-                    "message": {
-                        "message_id": 1,
-                        "date": 1765000000,
-                        "chat": { "id": -1001, "type": "supergroup" },
-                        "from": { "id": 5, "is_bot": false, "first_name": "U" },
-                        "text": "hello"
-                    }
-                })
-                .to_string(),
-            )
+            .body(make_payload(1))
             .send()
             .await
             .unwrap();
-        assert_eq!(ok_resp.status(), 200);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(received.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.status(), 200);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let r2 = client
+            .post(format!("http://{addr}/telegram/webhook"))
+            .header("X-Telegram-Bot-Api-Secret-Token", "wh_secret_123")
+            .body(make_payload(2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+
+        let r3 = client
+            .post(format!("http://{addr}/telegram/webhook"))
+            .header("X-Telegram-Bot-Api-Secret-Token", "wh_secret_123")
+            .body(make_payload(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), 503);
+
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(proc.seen.load(Ordering::SeqCst), 2);
 
         let _ = stop_tx.send(());
         srv.await.unwrap();
