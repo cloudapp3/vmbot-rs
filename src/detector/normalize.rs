@@ -3,7 +3,7 @@
 
 /// Strip zero-width / format obfuscation code points, convert full-width ASCII
 /// (`ＵＳＤＴ`, `Ｔ.ｍｅ`) to standard ASCII, fold high-frequency Traditional Chinese
-/// grey-industry characters (`萬->万`, `賺->赚`, `點->点`, `簡->简`) to Simplified,
+/// grey-industry characters (`萬->万`, `賺->赚`, `點->点`, `簡->简`, `鈔->钞`) to Simplified,
 /// collapse whitespace, and lowercase.
 pub fn normalize_text(input: &str) -> String {
     if input.is_empty() {
@@ -66,6 +66,9 @@ const fn fold_cjk_variant(ch: char) -> char {
         '賺' => '赚',
         '錢' => '钱',
         '幣' => '币',
+        '鈔' => '钞',
+        '貼' => '贴',
+        '紙' => '纸',
         '塊' => '块',
         '財' => '财',
         '資' => '资',
@@ -77,6 +80,9 @@ const fn fold_cjk_variant(ch: char) -> char {
         '虧' => '亏',
         '進' => '进',
         '來' => '来',
+        '過' => '过',
+        '遞' => '递',
+        '驗' => '验',
         '點' => '点',
         '擊' => '击',
         '簡' => '简',
@@ -99,6 +105,7 @@ const fn fold_cjk_variant(ch: char) -> char {
         '報' => '报',
         '賭' => '赌',
         '樂' => '乐',
+        '娛' => '娱',
         '莊' => '庄',
         '開' => '开',
         '獎' => '奖',
@@ -109,6 +116,16 @@ const fn fold_cjk_variant(ch: char) -> char {
         '實' => '实',
         '認' => '认',
         '證' => '证',
+        '偽' | '僞' => '伪',
+        '製' => '制',
+        '檔' => '档',
+        '盜' => '盗',
+        '難' => '难',
+        '護' => '护',
+        '簽' => '签',
+        '槍' => '枪',
+        '彈' => '弹',
+        '聽' => '听',
         '約' => '约',
         '藥' => '药',
         '黃' => '黄',
@@ -177,5 +194,11 @@ mod tests {
         let join_spam_name = "赚麻了🔥跑进来👍日入1萬";
         let join_norm = normalize_text(join_spam_name);
         assert_eq!(compact_text(&join_norm), "赚麻了跑进来日入1万");
+
+        let contact_contraband = "一手假鈔🔥可快遞面交可過機";
+        assert_eq!(
+            compact_text(&normalize_text(contact_contraband)),
+            "一手假钞可快递面交可过机"
+        );
     }
 }

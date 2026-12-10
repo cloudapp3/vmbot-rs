@@ -21,7 +21,7 @@
   - 日常随时执行 `vmbot-rs tui` 打开全屏 `ratatui` 监控与控制面板：按 `m` 零停机热切换单群处置档位（`SIGHUP` 热重载），按 `g` 切换全局默认档位，按 `l` 切换界面语言，按 `r` / `s` 一键重启或启停服务。
 - **零验证码信任阶梯与五类灰产结构化拦截**：
   - 群主、管理员与本群绑定的官方通知频道（`linked_chat_id`）自动豁免（群元数据拉取异常时保守跳过防误删）；普通群友正常发言满 `5` 条自动晋升白名单。
-  - 秒杀**静默进群挂牌广告号**（同时监听 `new_chat_members` 与 `chat_member`、繁简异体字折叠、动态收益诈骗模板及诱导词+`@handle` 主页核验，不误伤正常开发者 Bio）、跨频道外部引用（`external_reply`）、新人主页 `Bio` 与个人推广频道（`personal_chat`）、陌生频道马甲（`banChatSenderChat`）与外部快拍（`story`）、单趟零宽/全角混淆链接、`edited_message` 篡改及 CAS 云端黑名单。
+  - 秒杀**静默进群挂牌广告号**（同时监听 `new_chat_members` 与 `chat_member`、繁简异体字折叠、动态收益诈骗模板及诱导词+`@handle` 主页核验，不误伤正常开发者 Bio）、`getStickerSet` 引流贴纸包标题透视（专杀“点此贴纸了解”）、新人聊满 2 条文字解锁发图/贴纸/视频门槛（`MEDIA_UNLOCK_MESSAGES=2`，零 OCR 内存开销）、新人原生联系人名片（`contact`）与第三方内联按钮卡（`via_bot`）、地图定位/投票等非文本藏词卡片、贴纸刷白名单防刷保护、跨频道外部引用（`external_reply`）、新人主页 `Bio` 与个人推广频道（`personal_chat`）、陌生频道马甲（`banChatSenderChat`）与外部快拍（`story`）、单趟零宽/全角混淆链接、`edited_message` 篡改及 CAS 云端黑名单。
 - **群内静默秒删 + 私聊一键误杀解封**：群内零刷屏提示；私聊审计卡点击恢复时实时校验操作人 `can_restrict_members` 权限。
 
 ## 30 秒交互式上手

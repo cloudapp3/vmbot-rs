@@ -196,6 +196,10 @@ impl Lang {
             "newcomer_invite_link" | "invite_link" => t.rule_invite_link,
             "ad_keyword" => t.rule_ad_keyword,
             "display_name_ad" => t.rule_display_name_ad,
+            "contact_card" => t.rule_contact_card,
+            "inline_bot_card" => t.rule_inline_bot_card,
+            "newcomer_media_lock" => t.rule_newcomer_media,
+            "sticker_pack_ad" => t.rule_sticker_pack_ad,
             _ => t.rule_other,
         }
     }
@@ -317,6 +321,8 @@ pub struct BotStrings {
     pub status_cas_label: &'static str,
     pub status_bio_label: &'static str,
     pub status_join_label: &'static str,
+    pub status_sticker_label: &'static str,
+    pub status_media_unlock_label: &'static str,
     pub status_public_label: &'static str,
     pub status_lang_label: &'static str,
     pub stats_title: &'static str,
@@ -352,6 +358,7 @@ pub struct BotStrings {
 }
 
 impl Lang {
+    #[allow(clippy::too_many_arguments)]
     pub fn render_status_html(
         self,
         threshold: usize,
@@ -359,6 +366,8 @@ impl Lang {
         cas: bool,
         bio: bool,
         join_check: bool,
+        sticker_check: bool,
+        media_unlock: usize,
         public_mode: bool,
     ) -> String {
         let b = self.bot();
@@ -369,6 +378,8 @@ impl Lang {
              • {}: <code>{cas}</code>\n\
              • {}: <code>{bio}</code>\n\
              • {}: <code>{join_check}</code>\n\
+             • {}: <code>{sticker_check}</code>\n\
+             • {}: <code>{media_unlock}</code>\n\
              • {}: <code>{public_mode}</code>\n\
              • {}: <code>{}</code>",
             b.status_title,
@@ -377,6 +388,8 @@ impl Lang {
             b.status_cas_label,
             b.status_bio_label,
             b.status_join_label,
+            b.status_sticker_label,
+            b.status_media_unlock_label,
             b.status_public_label,
             b.status_lang_label,
             self.native_name(),
@@ -774,6 +787,8 @@ const BOT_EN: BotStrings = BotStrings {
     status_cas_label: "CAS cloud blacklist",
     status_bio_label: "Newcomer Bio/Channel check",
     status_join_label: "Silent joiner Name/Bio check",
+    status_sticker_label: "Sticker-pack title funnel check",
+    status_media_unlock_label: "Newcomer media unlock (texts)",
     status_public_label: "Multi-tenant public privacy mode",
     status_lang_label: "Language",
     stats_title: "vmbot-rs Interception Report",
@@ -824,6 +839,8 @@ const BOT_ZH: BotStrings = BotStrings {
     status_cas_label: "CAS 云黑名单",
     status_bio_label: "新人主页 Bio/频道核验",
     status_join_label: "进群昵称/简介静默安检",
+    status_sticker_label: "贴纸包标题引流透视",
+    status_media_unlock_label: "新人发图/贴纸解锁门槛（条）",
     status_public_label: "公益多租户隐私模式",
     status_lang_label: "当前语言",
     stats_title: "vmbot-rs 拦截统计简报",
@@ -874,6 +891,8 @@ const BOT_RU: BotStrings = BotStrings {
     status_cas_label: "База CAS антиспам",
     status_bio_label: "Проверка био/канала новичков",
     status_join_label: "Тихая проверка при входе",
+    status_sticker_label: "Проверка названий стикерпаков",
+    status_media_unlock_label: "Порог медиа для новичков (сообщ.)",
     status_public_label: "Публичный мультиарендный режим",
     status_lang_label: "Язык",
     stats_title: "Статистика перехвата vmbot-rs",
@@ -924,6 +943,8 @@ const BOT_ES: BotStrings = BotStrings {
     status_cas_label: "Lista negra CAS",
     status_bio_label: "Revisión de Bio/Canal",
     status_join_label: "Revisión silenciosa al entrar",
+    status_sticker_label: "Inspección de packs de stickers",
+    status_media_unlock_label: "Mensajes para desbloquear multimedia",
     status_public_label: "Modo público multi-grupo",
     status_lang_label: "Idioma",
     stats_title: "Informe de Intercepción vmbot-rs",
@@ -974,6 +995,8 @@ const BOT_JA: BotStrings = BotStrings {
     status_cas_label: "CAS クラウドブラックリスト",
     status_bio_label: "新規メンバー Bio/チャンネル検査",
     status_join_label: "参加時ニックネーム/Bio静默検査",
+    status_sticker_label: "スタンプパック名スパム検査",
+    status_media_unlock_label: "新規メディア解禁メッセージ数",
     status_public_label: "マルチテナント公開保護モード",
     status_lang_label: "言語",
     stats_title: "vmbot-rs サイレント遮断統計",
@@ -1024,6 +1047,8 @@ const BOT_KO: BotStrings = BotStrings {
     status_cas_label: "CAS 클라우드 블랙리스트",
     status_bio_label: "신규 멤버 프로필/채널 검사",
     status_join_label: "입장 시 닉네임/프로필 무음 검사",
+    status_sticker_label: "스티커팩 제목 광고 투시",
+    status_media_unlock_label: "신규 미디어 잠금 해제 대화 수",
     status_public_label: "멀티테넌트 공익 보호 모드",
     status_lang_label: "언어",
     stats_title: "vmbot-rs 스팸 차단 통계",
@@ -1074,6 +1099,8 @@ const BOT_PT: BotStrings = BotStrings {
     status_cas_label: "Lista negra CAS",
     status_bio_label: "Verificação de Bio/Canal",
     status_join_label: "Verificação silenciosa ao entrar",
+    status_sticker_label: "Inspeção de pacotes de figurinhas",
+    status_media_unlock_label: "Mensagens p/ liberar mídia",
     status_public_label: "Modo público multi-grupo",
     status_lang_label: "Idioma",
     stats_title: "Relatório de Bloqueios vmbot-rs",
@@ -1124,6 +1151,8 @@ const BOT_DE: BotStrings = BotStrings {
     status_cas_label: "CAS-Sperrliste",
     status_bio_label: "Bio-/Kanalprüfung für Neue",
     status_join_label: "Stille Beitrittsprüfung (Name/Bio)",
+    status_sticker_label: "Stickerpaket-Titelprüfung",
+    status_media_unlock_label: "Medienfreigabe nach Texten",
     status_public_label: "Öffentlicher Mandantenmodus",
     status_lang_label: "Sprache",
     stats_title: "vmbot-rs Abfangstatistik",
@@ -1222,6 +1251,10 @@ pub struct TuiStrings {
     pub rule_invite_link: &'static str,
     pub rule_ad_keyword: &'static str,
     pub rule_display_name_ad: &'static str,
+    pub rule_contact_card: &'static str,
+    pub rule_inline_bot_card: &'static str,
+    pub rule_newcomer_media: &'static str,
+    pub rule_sticker_pack_ad: &'static str,
     pub rule_other: &'static str,
 }
 
@@ -1295,6 +1328,10 @@ const TUI_EN: TuiStrings = TuiStrings {
     rule_invite_link: "Invite Link",
     rule_ad_keyword: "Spam Keyword",
     rule_display_name_ad: "Ad Display Name",
+    rule_contact_card: "Contact Card Ad",
+    rule_inline_bot_card: "Inline Bot Card",
+    rule_newcomer_media: "Newcomer Media Lock",
+    rule_sticker_pack_ad: "Sticker-Pack Funnel",
     rule_other: "Other Rule",
 };
 
@@ -1367,7 +1404,11 @@ const TUI_ZH: TuiStrings = TuiStrings {
     rule_hidden_link: "伪装文字超链接",
     rule_invite_link: "外部群/频道邀请链",
     rule_ad_keyword: "混淆违禁词命中",
-    rule_display_name_ad: "广告昵称名片",
+    rule_display_name_ad: "广告昵称挂牌",
+    rule_contact_card: "联系人名片引流",
+    rule_inline_bot_card: "内联按钮广告卡",
+    rule_newcomer_media: "新人未解锁富媒体",
+    rule_sticker_pack_ad: "贴纸包标题引流",
     rule_other: "其他规则",
 };
 
@@ -1441,6 +1482,10 @@ const TUI_RU: TuiStrings = TuiStrings {
     rule_invite_link: "Инвайт-ссылка",
     rule_ad_keyword: "Спам-слово",
     rule_display_name_ad: "Рекламный ник",
+    rule_contact_card: "Визитка-спам",
+    rule_inline_bot_card: "Инлайн-бот спам",
+    rule_newcomer_media: "Медиа-лок новичков",
+    rule_sticker_pack_ad: "Спам-стикерпак",
     rule_other: "Другое",
 };
 
@@ -1514,6 +1559,10 @@ const TUI_ES: TuiStrings = TuiStrings {
     rule_invite_link: "Enlace invitación",
     rule_ad_keyword: "Palabra spam",
     rule_display_name_ad: "Nombre con spam",
+    rule_contact_card: "Tarjeta contacto",
+    rule_inline_bot_card: "Tarjeta bot inline",
+    rule_newcomer_media: "Bloqueo multimedia nuevo",
+    rule_sticker_pack_ad: "Pack de stickers spam",
     rule_other: "Otra regla",
 };
 
@@ -1587,6 +1636,10 @@ const TUI_JA: TuiStrings = TuiStrings {
     rule_invite_link: "外部招待リンク",
     rule_ad_keyword: "難読化スパム語句",
     rule_display_name_ad: "広告ニックネーム",
+    rule_contact_card: "連絡先カード広告",
+    rule_inline_bot_card: "インラインBot広告",
+    rule_newcomer_media: "新規メディア制限",
+    rule_sticker_pack_ad: "広告スタンプパック",
     rule_other: "その他",
 };
 
@@ -1660,6 +1713,10 @@ const TUI_KO: TuiStrings = TuiStrings {
     rule_invite_link: "외부 초대 링크",
     rule_ad_keyword: "변조 스팸 키워드",
     rule_display_name_ad: "광고 닉네임",
+    rule_contact_card: "연락처 카드 광고",
+    rule_inline_bot_card: "인라인 봇 카드",
+    rule_newcomer_media: "신규 미디어 잠금",
+    rule_sticker_pack_ad: "광고 스티커팩",
     rule_other: "기타 규칙",
 };
 
@@ -1733,6 +1790,10 @@ const TUI_PT: TuiStrings = TuiStrings {
     rule_invite_link: "Link de convite",
     rule_ad_keyword: "Palavra de spam",
     rule_display_name_ad: "Nome com anúncio",
+    rule_contact_card: "Cartão de contato",
+    rule_inline_bot_card: "Cartão bot inline",
+    rule_newcomer_media: "Bloqueio de mídia",
+    rule_sticker_pack_ad: "Pacote de sticker spam",
     rule_other: "Outra regra",
 };
 
@@ -1806,6 +1867,10 @@ const TUI_DE: TuiStrings = TuiStrings {
     rule_invite_link: "Einladungslink",
     rule_ad_keyword: "Spam-Stichwort",
     rule_display_name_ad: "Werbe-Anzeigename",
+    rule_contact_card: "Kontaktkarten-Spam",
+    rule_inline_bot_card: "Inline-Bot-Karte",
+    rule_newcomer_media: "Neulings-Mediensperre",
+    rule_sticker_pack_ad: "Werbe-Stickerpaket",
     rule_other: "Sonstige",
 };
 

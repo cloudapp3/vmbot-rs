@@ -41,6 +41,8 @@ pub struct EnvDraft {
     pub cas_enabled: bool,
     pub bio_check_enabled: bool,
     pub join_check_enabled: bool,
+    pub sticker_check_enabled: bool,
+    pub media_unlock_messages: usize,
     pub block_personal_channel_on_first_msg: bool,
     pub public_mode: bool,
     pub flush_interval: String,
@@ -68,6 +70,8 @@ impl Default for EnvDraft {
             cas_enabled: true,
             bio_check_enabled: true,
             join_check_enabled: true,
+            sticker_check_enabled: true,
+            media_unlock_messages: 2,
             block_personal_channel_on_first_msg: true,
             public_mode: false,
             flush_interval: "5s".to_owned(),
@@ -137,6 +141,14 @@ impl EnvDraft {
         }
         if let Some(v) = map.get("JOIN_CHECK_ENABLED") {
             d.join_check_enabled = parse_loose_bool(v, true);
+        }
+        if let Some(v) = map.get("STICKER_CHECK_ENABLED") {
+            d.sticker_check_enabled = parse_loose_bool(v, true);
+        }
+        if let Some(v) = map.get("MEDIA_UNLOCK_MESSAGES")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            d.media_unlock_messages = n;
         }
         if let Some(v) = map.get("BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG") {
             d.block_personal_channel_on_first_msg = parse_loose_bool(v, true);
@@ -215,6 +227,8 @@ MUTE_DURATION={mute_duration}
 CAS_ENABLED={cas_enabled}
 BIO_CHECK_ENABLED={bio_check_enabled}
 JOIN_CHECK_ENABLED={join_check_enabled}
+STICKER_CHECK_ENABLED={sticker_check_enabled}
+MEDIA_UNLOCK_MESSAGES={media_unlock_messages}
 BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG={block_personal}
 EXTRA_KEYWORDS={extra_keywords}
 
@@ -242,6 +256,8 @@ QUEUE_SIZE={queue_size}
             cas_enabled = self.cas_enabled,
             bio_check_enabled = self.bio_check_enabled,
             join_check_enabled = self.join_check_enabled,
+            sticker_check_enabled = self.sticker_check_enabled,
+            media_unlock_messages = self.media_unlock_messages,
             block_personal = self.block_personal_channel_on_first_msg,
             extra_keywords = self.extra_keywords,
             public_mode = self.public_mode,

@@ -42,6 +42,8 @@ OPTIONS:
       --cas-url <URL>                  CAS API base URL (env: CAS_BASE_URL, default: https://api.cas.chat)
       --bio-check <true|false>         Enable newcomer GetChat Bio & PersonalChat inspection (env: BIO_CHECK_ENABLED, default: true)
       --join-check <true|false>        Enable silent join-time Display Name/CAS/Bio inspection (env: JOIN_CHECK_ENABLED, default: true)
+      --sticker-check <true|false>     Inspect newcomer StickerSet titles via getStickerSet (env: STICKER_CHECK_ENABLED, default: true)
+      --media-unlock <N>               Clean texts required before unlocking photos/stickers/videos (env: MEDIA_UNLOCK_MESSAGES, default: 2)
       --block-personal-channel <BOOL>  Flag first-time speakers mounting promo PersonalChat (env: BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG, default: true)
       --extra-keywords <KW1,KW2,...>   Comma-separated extra blocked keywords (env: EXTRA_KEYWORDS)
       --public-mode <true|false>       Multi-tenant public hosted privacy mode (env: PUBLIC_MODE, default: false)
@@ -148,6 +150,8 @@ pub struct Config {
     pub cas_base_url: String,
     pub bio_check_enabled: bool,
     pub join_check_enabled: bool,
+    pub sticker_check_enabled: bool,
+    pub media_unlock_messages: usize,
     pub block_personal_channel_on_first_msg: bool,
     pub extra_keywords: Vec<String>,
     pub public_mode: bool,
@@ -178,6 +182,8 @@ impl Default for Config {
             cas_base_url: "https://api.cas.chat".to_owned(),
             bio_check_enabled: true,
             join_check_enabled: true,
+            sticker_check_enabled: true,
+            media_unlock_messages: 2,
             block_personal_channel_on_first_msg: true,
             extra_keywords: Vec::new(),
             public_mode: false,
@@ -448,6 +454,14 @@ impl Config {
         if let Some(v) = non_empty(getenv("JOIN_CHECK_ENABLED")) {
             cfg.join_check_enabled = parse_bool(&v, "JOIN_CHECK_ENABLED")?;
         }
+        if let Some(v) = non_empty(getenv("STICKER_CHECK_ENABLED")) {
+            cfg.sticker_check_enabled = parse_bool(&v, "STICKER_CHECK_ENABLED")?;
+        }
+        if let Some(v) = non_empty(getenv("MEDIA_UNLOCK_MESSAGES")) {
+            cfg.media_unlock_messages = v
+                .parse::<usize>()
+                .map_err(|_| format!("invalid MEDIA_UNLOCK_MESSAGES {v:?}"))?;
+        }
         if let Some(v) = non_empty(getenv("BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG")) {
             cfg.block_personal_channel_on_first_msg =
                 parse_bool(&v, "BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG")?;
@@ -575,6 +589,17 @@ impl Config {
                 "-join-check" | "--join-check" => {
                     let v = next_val(&flag)?;
                     cfg.join_check_enabled = parse_bool(&v, &flag)?;
+                }
+                "-sticker-check" | "--sticker-check" => {
+                    let v = next_val(&flag)?;
+                    cfg.sticker_check_enabled = parse_bool(&v, &flag)?;
+                }
+                "-media-unlock" | "--media-unlock" => {
+                    let v = next_val(&flag)?;
+                    cfg.media_unlock_messages = v
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
                 }
                 "-block-personal-channel" | "--block-personal-channel" => {
                     let v = next_val(&flag)?;

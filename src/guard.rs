@@ -12,12 +12,12 @@ use tgbot_rs::Bot;
 use tgbot_rs::methods::{
     AnswerCallbackQueryParams, BanChatMemberParams, BanChatSenderChatParams, DeleteMessageParams,
     EditMessageTextParams, GetChatAdministratorsParams, GetChatMemberParams, GetChatParams,
-    GetMeParams, RestrictChatMemberParams, SendMessageParams, UnbanChatMemberParams,
-    UnbanChatSenderChatParams,
+    GetMeParams, GetStickerSetParams, RestrictChatMemberParams, SendMessageParams,
+    UnbanChatMemberParams, UnbanChatSenderChatParams,
 };
 use tgbot_rs::types::{
     CallbackQuery, ChatFullInfo, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup,
-    LinkPreviewOptions, Message, ReplyMarkup, User,
+    LinkPreviewOptions, Message, ReplyMarkup, StickerSet, User,
 };
 use tokio::sync::OnceCell;
 use tracing::warn;
@@ -35,7 +35,9 @@ use crate::store::Store;
 
 const CHAT_META_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const USER_PROFILE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const STICKER_SET_CACHE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MAX_PROFILE_CACHE_SIZE: usize = 4096;
+const MAX_STICKER_CACHE_SIZE: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Default)]
@@ -50,6 +52,12 @@ struct CachedChatMeta {
 #[derive(Clone)]
 struct CachedProfile {
     info: Arc<ChatFullInfo>,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedStickerSet {
+    title: String,
     expires_at: Instant,
 }
 
@@ -70,6 +78,7 @@ pub struct GuardService {
     bot_me: OnceCell<User>,
     chat_meta: RwLock<HashMap<i64, CachedChatMeta>>,
     user_profiles: RwLock<HashMap<i64, CachedProfile>>,
+    sticker_sets: RwLock<HashMap<String, CachedStickerSet>>,
     rate_buckets: Mutex<HashMap<i64, RateBucket>>,
     recent_joins: Mutex<HashMap<(i64, i64), (Instant, bool)>>,
 }
@@ -86,6 +95,7 @@ impl GuardService {
             bot_me: OnceCell::new(),
             chat_meta: RwLock::new(HashMap::new()),
             user_profiles: RwLock::new(HashMap::new()),
+            sticker_sets: RwLock::new(HashMap::new()),
             rate_buckets: Mutex::new(HashMap::new()),
             recent_joins: Mutex::new(HashMap::new()),
         })
@@ -318,6 +328,8 @@ impl GuardService {
             self.cfg.cas_enabled,
             self.cfg.bio_check_enabled,
             self.cfg.join_check_enabled,
+            self.cfg.sticker_check_enabled,
+            self.cfg.media_unlock_messages,
             self.cfg.public_mode,
         );
         self.send_html_message(msg.chat.id, msg.message_thread_id, text, true, None)
@@ -1016,6 +1028,8 @@ impl GuardService {
                     approved_messages: approved_count,
                     cas_enabled: self.cfg.cas_enabled,
                     bio_check_enabled: self.cfg.bio_check_enabled,
+                    sticker_check_enabled: self.cfg.sticker_check_enabled,
+                    media_unlock_messages: self.cfg.media_unlock_messages,
                     block_personal_channel_first_msg: self.cfg.block_personal_channel_on_first_msg,
                     allow_remote_l1,
                 },
@@ -1027,6 +1041,7 @@ impl GuardService {
             if kind == UpdateKind::Message
                 && let Some(ref from) = msg.from
                 && !from.is_bot
+                && crate::detector::qualifies_for_trust_credit(msg)
             {
                 self.store.record_clean_message(msg.chat.id, from.id);
             }
@@ -1156,13 +1171,7 @@ impl GuardService {
             b.unknown_sender.to_owned()
         };
 
-        let raw_snippet = msg
-            .text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| msg.caption.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or(b.non_text_placeholder);
-        let snippet = crate::detector::truncate_chars(raw_snippet, 160);
+        let snippet = crate::detector::summarize_message_snapshot(msg, b.non_text_placeholder);
 
         let mut html = format!("🛡 <b>{}</b>\n", b.audit_title);
         html.push_str(&format!(
@@ -1506,6 +1515,49 @@ impl ProfileInspector for GuardService {
             Ok(Box::new((*arc_info).clone()))
         })
     }
+
+    fn fetch_sticker_set_title<'a>(
+        &'a self,
+        set_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        let key = set_name.trim().to_owned();
+        Box::pin(async move {
+            if key.is_empty() {
+                return Err("empty sticker set name".to_owned());
+            }
+            let now = Instant::now();
+            if let Ok(guard) = self.sticker_sets.read()
+                && let Some(cached) = guard.get(&key)
+                && now < cached.expires_at
+            {
+                return Ok(cached.title.clone());
+            }
+
+            let set: Box<StickerSet> =
+                call_stack_safe(&self.bot, "getStickerSet", &GetStickerSetParams::new(&key))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let title = set.title.clone();
+
+            if let Ok(mut guard) = self.sticker_sets.write() {
+                if guard.len() >= MAX_STICKER_CACHE_SIZE {
+                    guard.retain(|_, v| now < v.expires_at);
+                    if guard.len() >= MAX_STICKER_CACHE_SIZE {
+                        guard.clear();
+                    }
+                }
+                guard.insert(
+                    key,
+                    CachedStickerSet {
+                        title: title.clone(),
+                        expires_at: now + STICKER_SET_CACHE_TTL,
+                    },
+                );
+            }
+
+            Ok(title)
+        })
+    }
 }
 
 fn parse_audit_callback(cb: &CallbackQuery) -> Option<(&str, i64, i64)> {
@@ -1565,7 +1617,16 @@ fn is_pure_service_event(msg: &Message) -> bool {
         || msg.audio.is_some()
         || msg.voice.is_some()
         || msg.contact.is_some()
-        || msg.poll.is_some();
+        || msg.poll.is_some()
+        || msg.venue.is_some()
+        || msg.location.is_some()
+        || msg.game.is_some()
+        || msg.dice.is_some()
+        || msg.via_bot.is_some()
+        || msg.reply_markup.is_some()
+        || msg.video_note.is_some()
+        || msg.live_photo.is_some()
+        || msg.paid_media.is_some();
 
     if has_content {
         return false;
@@ -2197,5 +2258,239 @@ mod tests {
                 .unwrap()
                 .contains("display_name_ad")
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_blocks_untrusted_contact_card_audits_snapshot_and_prevents_sticker_trust_farming()
+    {
+        let group_id: i64 = -1009922;
+        let owner_id: i64 = 1000;
+        let spammer_id: i64 = 771122;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Delete,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            join_check_enabled: true,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 2).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) Spammer ("Puneet") tries farming 3 single-char noise messages ("1") to bypass `trust_threshold = 2` -> MUST stay at 0!
+        for i in 0..3 {
+            let noise = decode_update_value(serde_json::json!({
+                "update_id": 2000 + i,
+                "message": {
+                    "message_id": 300 + i,
+                    "date": 1765000400 + i,
+                    "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                    "from": { "id": spammer_id, "is_bot": false, "first_name": "Puneet" },
+                    "text": "1"
+                }
+            }))
+            .await
+            .unwrap();
+            svc.handle_update(noise).await.unwrap();
+        }
+        let (rec, trusted) = store.lookup_member(group_id, spammer_id);
+        assert!(!trusted);
+        assert_eq!(rec.approved_count, 0);
+
+        // 2) Spammer drops the live `假钞🔥可快递面交可过机` (+66 8 2380 3862) Contact card -> deleted + audited!
+        let contact_upd = decode_update_value(serde_json::json!({
+            "update_id": 2010,
+            "message": {
+                "message_id": 350,
+                "date": 1765000410,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": spammer_id, "is_bot": false, "first_name": "Puneet" },
+                "contact": {
+                    "phone_number": "+66 8 2380 3862",
+                    "first_name": "假钞🔥可快递面交可过机",
+                    "user_id": 66998877
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(contact_upd).await.unwrap();
+
+        let dels = srv.calls_for("deleteMessage");
+        assert_eq!(dels.len(), 1);
+        assert_eq!(dels[0]["message_id"], serde_json::json!(350));
+
+        let sent = srv.calls_for("sendMessage");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["chat_id"], serde_json::json!(owner_id));
+        let audit_html = sent[0]["text"].as_str().unwrap();
+        assert!(audit_html.contains("contact_card"));
+        assert!(audit_html.contains("[contact] 假钞🔥可快递面交可过机 (+66 8 2380 3862)"));
+    }
+
+    #[tokio::test]
+    async fn e2e_newcomer_media_gate_and_get_sticker_set_funnel_title_inspection() {
+        let group_id: i64 = -1009933;
+        let owner_id: i64 = 1000;
+        let user_id: i64 = 881199;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+
+        srv.on_method("getStickerSet", |body| {
+            let name = body["name"].as_str().unwrap_or("");
+            let title = if name == "fakemoney_pack" {
+                "精仿母板假钞包过市面验钞机 👉 @fakemoney88"
+            } else {
+                "Cute Cats by @fStikBot"
+            };
+            serde_json::json!({
+                "name": name,
+                "title": title,
+                "sticker_type": "regular",
+                "stickers": []
+            })
+        });
+
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Ban,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            trust_threshold: 5,
+            media_unlock_messages: 2,
+            sticker_check_enabled: true,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) 0-message stranger drops an ad Photo/Sticker immediately on entry -> blocked at L0 (`newcomer_media_lock`), zero `getStickerSet` calls!
+        let zero_msg_photo = decode_update_value(serde_json::json!({
+            "update_id": 3001,
+            "message": {
+                "message_id": 401,
+                "date": 1765000501,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 990011, "is_bot": false, "first_name": "Victor" },
+                "photo": [
+                    { "file_id": "p1", "file_unique_id": "up1", "width": 600, "height": 600 }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(zero_msg_photo).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        assert_eq!(srv.calls_for("banChatMember").len(), 1);
+        assert!(srv.calls_for("getStickerSet").is_empty());
+
+        // 2) Normal newcomer chats 2 genuine text messages -> unlocks screenshots & normal stickers!
+        for (i, line) in [(1, "大家好，刚来本群"), (2, "想问下美西CN2哪家比较稳")].into_iter()
+        {
+            let clean = decode_update_value(serde_json::json!({
+                "update_id": 3010 + i,
+                "message": {
+                    "message_id": 410 + i,
+                    "date": 1765000510 + i,
+                    "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                    "from": { "id": user_id, "is_bot": false, "first_name": "Lin" },
+                    "text": line
+                }
+            }))
+            .await
+            .unwrap();
+            svc.handle_update(clean).await.unwrap();
+        }
+        assert_eq!(store.lookup_member(group_id, user_id).0.approved_count, 2);
+
+        // 3) Unlocked newcomer (`approved_count == 2 < 5`) posts a benchmark screenshot & a cute sticker -> BOTH allowed!
+        let bench_photo = decode_update_value(serde_json::json!({
+            "update_id": 3020,
+            "message": {
+                "message_id": 420,
+                "date": 1765000520,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": user_id, "is_bot": false, "first_name": "Lin" },
+                "photo": [
+                    { "file_id": "bench", "file_unique_id": "ubench", "width": 1200, "height": 800 }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(bench_photo).await.unwrap();
+
+        let cute_stk = decode_update_value(serde_json::json!({
+            "update_id": 3021,
+            "message": {
+                "message_id": 421,
+                "date": 1765000521,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": user_id, "is_bot": false, "first_name": "Lin" },
+                "sticker": {
+                    "file_id": "cat1",
+                    "file_unique_id": "ucat1",
+                    "type": "regular",
+                    "width": 512,
+                    "height": 512,
+                    "is_animated": false,
+                    "is_video": false,
+                    "set_name": "cute_cats_pack"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(cute_stk).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1); // still only Victor's block!
+        assert_eq!(srv.calls_for("getStickerSet").len(), 1);
+
+        // 4) Sleeper spammer at `approved_count == 2` drops `"直接点此贴纸了解"` (`set_name = "fakemoney_pack"`)
+        //    -> `getStickerSet` inspects `StickerSet.title`, deletes + bans + resets member + audits!
+        let fake_stk = decode_update_value(serde_json::json!({
+            "update_id": 3022,
+            "message": {
+                "message_id": 422,
+                "date": 1765000522,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": user_id, "is_bot": false, "first_name": "Lin" },
+                "sticker": {
+                    "file_id": "fake1",
+                    "file_unique_id": "ufake1",
+                    "type": "regular",
+                    "width": 512,
+                    "height": 512,
+                    "is_animated": false,
+                    "is_video": false,
+                    "set_name": "fakemoney_pack"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(fake_stk).await.unwrap();
+
+        assert_eq!(srv.calls_for("deleteMessage").len(), 2);
+        assert_eq!(srv.calls_for("banChatMember").len(), 2);
+        assert_eq!(store.lookup_member(group_id, user_id).0.approved_count, 0);
+
+        let audits = srv.calls_for("sendMessage");
+        assert_eq!(audits.len(), 2);
+        let last_audit = audits[1]["text"].as_str().unwrap();
+        assert!(last_audit.contains("sticker_pack_ad"));
+        assert!(last_audit.contains("fakemoney_pack"));
     }
 }
