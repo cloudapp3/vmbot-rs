@@ -27,6 +27,7 @@ pub const RULE_CONTACT_CARD: &str = "contact_card";
 pub const RULE_INLINE_BOT_CARD: &str = "inline_bot_card";
 pub const RULE_NEWCOMER_MEDIA: &str = "newcomer_media_lock";
 pub const RULE_STICKER_PACK_AD: &str = "sticker_pack_ad";
+pub const RULE_HANDLE_FUNNEL: &str = "handle_funnel";
 pub const RULE_CAS_BAN: &str = "cas_blacklist";
 pub const RULE_PROFILE_BIO_FUNNEL: &str = "profile_bio_channel";
 
@@ -40,11 +41,29 @@ const DEFAULT_MESSAGE_KEYWORDS: &[&str] = &[
     "免费带单",
     "稳赚不赔",
     "日赚千元",
+    "跑分",
     "跑分兼职",
     "跑分车队",
+    "拿码来",
+    "拿码收",
+    "供码",
+    "码商",
+    "收款码兼职",
+    "出租收款码",
+    "租收款码",
+    "卡商收卡",
+    "银行卡代收",
+    "代收代付",
+    "洗u",
     "u商收u",
     "高价收u",
     "黑u白资",
+    "博彩",
+    "百家乐",
+    "合约带单",
+    "福利群",
+    "吃瓜群",
+    "私信领",
     "代实名",
     "裸聊",
     "约炮同城",
@@ -112,6 +131,9 @@ const DEFAULT_BIO_KEYWORDS: &[&str] = &[
     "合约带单",
     "返佣",
     "跑分",
+    "拿码来",
+    "供码",
+    "码商",
     "洗u",
     "代付",
     "代实名",
@@ -220,6 +242,66 @@ const FUNNEL_CTA_WORDS: &[&str] = &[
     "канал",
     "пиши",
     "заработок",
+];
+
+/// High-precision inducement signals for untrusted group message bodies containing an
+/// external `@handle` (deliberately excludes everyday polite tech-group words like
+/// `"老板"`, `"了解"`, `"项目"`, `"客服"` so tagging `@admin` in a normal VPS question
+/// never false-positives).
+const MESSAGE_HANDLE_FUNNEL_EMOJIS: &[char] = &[
+    '👉', '👆', '👇', '👈', '↘', '⬇', '💰', '💵', '💴', '🧧', '🔞', '💋', '🎲', '🎰',
+];
+
+const MESSAGE_HANDLE_FUNNEL_WORDS: &[&str] = &[
+    "干活",
+    "兼职",
+    "日结",
+    "一单一结",
+    "单结",
+    "拿码",
+    "收码",
+    "供码",
+    "收款码",
+    "代收",
+    "代付",
+    "跑分",
+    "车队",
+    "来钱",
+    "搞钱",
+    "赚钱",
+    "躺赚",
+    "发财",
+    "日入",
+    "日赚",
+    "月入",
+    "带单",
+    "上岸",
+    "回血",
+    "吃肉",
+    "收u",
+    "出u",
+    "换u",
+    "同城",
+    "约炮",
+    "裸聊",
+    "看片",
+    "福利",
+    "吃瓜",
+    "私聊",
+    "私信",
+    "双向",
+    "点我",
+    "加我",
+    "来兄弟",
+    "跑进来",
+    "招代理",
+    "招人",
+    "直营",
+    "认准",
+    "精仿",
+    "母板",
+    "验钞",
+    "面交",
 ];
 
 /// Async lookup boundary for L1 CAS and cached `getChat` user profile checks.
@@ -571,10 +653,12 @@ impl Detector {
         let normalized = normalize_text(&raw_content);
         let compacted = compact_text(&normalized);
 
-        if in_msg.approved_messages == 0 && contains_telegram_invite(&normalized) {
+        if in_msg.approved_messages == 0
+            && (contains_telegram_invite(&normalized) || contains_public_tme_link(&normalized))
+        {
             return Verdict::hit(
                 RULE_NEWCOMER_LINK,
-                "first-time speaker posted Telegram invite link",
+                "first-time speaker posted Telegram channel/invite link",
                 truncate_chars(&raw_content, 120),
             );
         }
@@ -595,6 +679,24 @@ impl Detector {
                 format!("matched money-funnel pattern ({pat})"),
                 truncate_chars(&raw_content, 120),
             );
+        }
+
+        // L0-5b: Untrusted message body advertising an external `@handle` alongside
+        // recruitment / money-mule / funnel signals (`"干活一天赚八千 拿码来收就行 @Ksaao8"`).
+        if msg.reply_to_message.is_none() {
+            let own_uname = msg.from.as_ref().and_then(|u| u.username.as_deref());
+            let ext_handles = extract_external_tg_handles(&raw_content, own_uname);
+            if !ext_handles.is_empty() && has_message_handle_funnel_signal(&raw_content, &compacted)
+            {
+                return Verdict::hit(
+                    RULE_HANDLE_FUNNEL,
+                    format!(
+                        "untrusted message directs traffic to external @{}",
+                        ext_handles[0]
+                    ),
+                    truncate_chars(&raw_content, 120),
+                );
+            }
         }
 
         // L0-6: Newcomer rich-media unlock gate (`MEDIA_UNLOCK_MESSAGES`, default 2).
@@ -830,17 +932,25 @@ pub fn matches_profit_scam_pattern(compacted: &str) -> Option<&'static str> {
         "日入",
         "日赚",
         "日薪",
-        "天入",
-        "天赚",
+        "日结",
         "一天赚",
+        "一天能赚",
+        "一天可赚",
+        "一天稳赚",
         "一天搞",
         "一天入",
         "每天赚",
         "每天搞",
         "单日赚",
         "单日搞",
+        "一单赚",
+        "每单赚",
+        "干活一天",
+        "兼职一天",
         "月入",
         "月赚",
+        "天入",
+        "天赚",
         "天搞",
     ];
 
@@ -848,8 +958,9 @@ pub fn matches_profit_scam_pattern(compacted: &str) -> Option<&'static str> {
         let mut search_from = 0usize;
         while let Some(rel) = compacted[search_from..].find(prefix) {
             let start = search_from + rel;
-            // `"天搞"` requires a preceding digit or CJK numeral (`1天搞2万` / `三天搞五万`)
-            if *prefix == "天搞" {
+            // `"天入"` / `"天赚"` / `"天搞"` require a preceding digit or CJK numeral
+            // (`1天搞2万` / `三天赚八千`), preventing `"今天入1000"` false positives.
+            if matches!(*prefix, "天入" | "天赚" | "天搞") {
                 let prev_ok = compacted[..start]
                     .chars()
                     .next_back()
@@ -898,12 +1009,16 @@ fn is_numeral_or_quantifier(c: char) -> bool {
 fn has_amount_and_money_unit(s: &str) -> bool {
     let mut chars = s.chars().peekable();
     let mut count = 0usize;
-    let mut saw_ascii_digit = false;
+    let mut ascii_digits = 0usize;
+    let mut saw_cjk_hundred_or_thousand = false;
 
     while let Some(&ch) = chars.peek() {
         if is_numeral_or_quantifier(ch) && count < 8 {
             if ch.is_ascii_digit() {
-                saw_ascii_digit = true;
+                ascii_digits += 1;
+            }
+            if matches!(ch, '百' | '千') {
+                saw_cjk_hundred_or_thousand = true;
             }
             count += 1;
             chars.next();
@@ -915,20 +1030,25 @@ fn has_amount_and_money_unit(s: &str) -> bool {
         return false;
     }
 
-    let Some(unit) = chars.next() else {
-        return false;
-    };
-    if matches!(unit, '万' | '千' | '元' | '块' | '刀' | '米') {
-        return true;
-    }
-    // Allow `300u` / `2w` only after explicit ASCII digits and not inside an English word.
-    if saw_ascii_digit && matches!(unit, 'u' | 'w') {
-        let next_is_alpha = chars.peek().is_some_and(|c| c.is_ascii_alphabetic());
-        if !next_is_alpha {
+    if let Some(&unit) = chars.peek() {
+        if matches!(unit, '万' | '亿' | '千' | '百' | '元' | '块' | '刀' | '米') {
             return true;
         }
+        // Allow `300u` / `2w` / `8k` after explicit ASCII digits when not inside an English word.
+        if ascii_digits > 0 && matches!(unit, 'u' | 'w' | 'k') {
+            let mut lookahead = chars.clone();
+            lookahead.next();
+            let next_is_alpha = lookahead.peek().is_some_and(|c| c.is_ascii_alphabetic());
+            if !next_is_alpha {
+                return true;
+            }
+        }
     }
-    false
+
+    // Spoken Chinese & bare high-amount forms omitting trailing `"元/块"`:
+    // - `"一天赚八千"` / `"日入五百"` / `"一天赚三千五"` (`saw_cjk_hundred_or_thousand`)
+    // - `"一天赚5000"` / `"日入800"` (`ascii_digits >= 3`)
+    saw_cjk_hundred_or_thousand || ascii_digits >= 3
 }
 
 /// Extract external Telegram `@handles` and `t.me/<slug>` usernames from raw text,
@@ -1016,6 +1136,18 @@ fn has_funnel_inducement_signal(raw: &str, compacted: &str) -> bool {
         return true;
     }
     FUNNEL_CTA_WORDS.iter().any(|w| compacted.contains(w))
+}
+
+fn has_message_handle_funnel_signal(raw: &str, compacted: &str) -> bool {
+    if raw
+        .chars()
+        .any(|c| MESSAGE_HANDLE_FUNNEL_EMOJIS.contains(&c))
+    {
+        return true;
+    }
+    MESSAGE_HANDLE_FUNNEL_WORDS
+        .iter()
+        .any(|w| compacted.contains(w))
 }
 
 fn contains_public_tme_link(text_lower: &str) -> bool {
@@ -2133,5 +2265,150 @@ mod tests {
             .await;
         assert!(v_ad_sticker.spam);
         assert_eq!(v_ad_sticker.rule, RULE_STICKER_PACK_AD);
+    }
+
+    #[tokio::test]
+    async fn catches_vpsmarket_money_mule_qian_bug_and_handle_funnel_without_false_positives() {
+        let detector = Detector::new(&[]);
+
+        // 1) Exact live VPSMarket spam (`Kierra Kirsten`: `干活一天赚八千 拿码来收就行 @Ksaao8`)
+        let ksaao_msg = decode_msg(serde_json::json!({
+            "message_id": 301,
+            "date": 1765000601,
+            "chat": { "id": -100100, "type": "supergroup", "title": "VPSMarket" },
+            "from": { "id": 991100, "is_bot": false, "first_name": "Kierra", "last_name": "Kirsten" },
+            "text": "干活一天赚八千 拿码来收就行 @Ksaao8"
+        }))
+        .await;
+        let v_ksaao = detector
+            .evaluate::<StubInspector>(
+                EvalInput {
+                    message: &ksaao_msg,
+                    linked_chat_id: None,
+                    chat_meta_complete: true,
+                    approved_messages: 0,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    sticker_check_enabled: true,
+                    media_unlock_messages: 2,
+                    block_personal_channel_first_msg: true,
+                    allow_remote_l1: false,
+                },
+                None,
+            )
+            .await;
+        assert!(v_ksaao.spam);
+
+        // 2) Profit template variants that omit trailing "元/块" (`一天赚八千`, `日入五百`, `一天赚5000`, `日赚8k`, `日结三千`)
+        for sample in [
+            "在家一天赚八千很轻松",
+            "副业日入五百起",
+            "每天赚5000不是梦",
+            "轻松日赚8k",
+            "日结三千日清",
+            "3天赚八千",
+        ] {
+            let compact = compact_text(&normalize_text(sample));
+            assert!(
+                matches_profit_scam_pattern(&compact).is_some(),
+                "expected profit template match on {sample}"
+            );
+        }
+
+        // 3) Pure message-body `@handle` recruitment funnel without any keyword or profit number:
+        let pure_handle_funnel = decode_msg(serde_json::json!({
+            "message_id": 302,
+            "date": 1765000602,
+            "chat": { "id": -100100, "type": "supergroup", "title": "VPSMarket" },
+            "from": { "id": 991101, "is_bot": false, "first_name": "Elena" },
+            "text": "缺人帮忙代收一单一结 懂的联系 @Ksaao8"
+        }))
+        .await;
+        let v_handle = detector
+            .evaluate::<StubInspector>(
+                EvalInput {
+                    message: &pure_handle_funnel,
+                    linked_chat_id: None,
+                    chat_meta_complete: true,
+                    approved_messages: 1,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    sticker_check_enabled: true,
+                    media_unlock_messages: 2,
+                    block_personal_channel_first_msg: true,
+                    allow_remote_l1: false,
+                },
+                None,
+            )
+            .await;
+        assert!(v_handle.spam);
+        assert_eq!(v_handle.rule, RULE_HANDLE_FUNNEL);
+
+        // 4) First-time speaker dropping public `t.me/Ksaao8` link:
+        let public_tme = decode_msg(serde_json::json!({
+            "message_id": 303,
+            "date": 1765000603,
+            "chat": { "id": -100100, "type": "supergroup", "title": "VPSMarket" },
+            "from": { "id": 991102, "is_bot": false, "first_name": "Mark" },
+            "text": "看看这个 https://t.me/Ksaao8"
+        }))
+        .await;
+        let v_tme = detector
+            .evaluate::<StubInspector>(
+                EvalInput {
+                    message: &public_tme,
+                    linked_chat_id: None,
+                    chat_meta_complete: true,
+                    approved_messages: 0,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    sticker_check_enabled: true,
+                    media_unlock_messages: 2,
+                    block_personal_channel_first_msg: true,
+                    allow_remote_l1: false,
+                },
+                None,
+            )
+            .await;
+        assert!(v_tme.spam);
+        assert_eq!(v_tme.rule, RULE_NEWCOMER_LINK);
+
+        // 5) Normal VPS group conversations MUST NEVER false-positive!
+        for clean_sample in [
+            "今天入1台RN小鸡，圣何塞延迟很稳",
+            "@admin 老板，想了解一下你们家美西 CN2 还有货吗？",
+            "请问这个开源项目怎么跑 @alice_dev",
+        ] {
+            let clean_msg = decode_msg(serde_json::json!({
+                "message_id": 310,
+                "date": 1765000610,
+                "chat": { "id": -100100, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 991109, "is_bot": false, "first_name": "NormalUser" },
+                "text": clean_sample
+            }))
+            .await;
+            let v_clean = detector
+                .evaluate::<StubInspector>(
+                    EvalInput {
+                        message: &clean_msg,
+                        linked_chat_id: None,
+                        chat_meta_complete: true,
+                        approved_messages: 0,
+                        cas_enabled: false,
+                        bio_check_enabled: false,
+                        sticker_check_enabled: true,
+                        media_unlock_messages: 2,
+                        block_personal_channel_first_msg: true,
+                        allow_remote_l1: false,
+                    },
+                    None,
+                )
+                .await;
+            assert!(
+                !v_clean.spam,
+                "legitimate VPS chat must never false-positive: {clean_sample} -> {:?}",
+                v_clean
+            );
+        }
     }
 }

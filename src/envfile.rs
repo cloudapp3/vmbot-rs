@@ -38,6 +38,8 @@ pub struct EnvDraft {
     pub trust_threshold: usize,
     pub punish_action: PunishAction,
     pub mute_duration: String,
+    pub strike_mute_threshold: usize,
+    pub strike_mute_duration: String,
     pub cas_enabled: bool,
     pub bio_check_enabled: bool,
     pub join_check_enabled: bool,
@@ -67,6 +69,8 @@ impl Default for EnvDraft {
             trust_threshold: 5,
             punish_action: PunishAction::Delete,
             mute_duration: "24h".to_owned(),
+            strike_mute_threshold: 3,
+            strike_mute_duration: "7d".to_owned(),
             cas_enabled: true,
             bio_check_enabled: true,
             join_check_enabled: true,
@@ -132,6 +136,16 @@ impl EnvDraft {
             && !v.trim().is_empty()
         {
             d.mute_duration = v.trim().to_owned();
+        }
+        if let Some(v) = map.get("STRIKE_MUTE_THRESHOLD")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            d.strike_mute_threshold = n;
+        }
+        if let Some(v) = map.get("STRIKE_MUTE_DURATION")
+            && !v.trim().is_empty()
+        {
+            d.strike_mute_duration = v.trim().to_owned();
         }
         if let Some(v) = map.get("CAS_ENABLED") {
             d.cas_enabled = parse_loose_bool(v, true);
@@ -224,6 +238,8 @@ STATE_FILE={state_file}
 TRUST_THRESHOLD={trust_threshold}
 PUNISH_ACTION={punish_action}
 MUTE_DURATION={mute_duration}
+STRIKE_MUTE_THRESHOLD={strike_mute_threshold}
+STRIKE_MUTE_DURATION={strike_mute_duration}
 CAS_ENABLED={cas_enabled}
 BIO_CHECK_ENABLED={bio_check_enabled}
 JOIN_CHECK_ENABLED={join_check_enabled}
@@ -253,6 +269,8 @@ QUEUE_SIZE={queue_size}
             trust_threshold = self.trust_threshold,
             punish_action = self.punish_action,
             mute_duration = self.mute_duration,
+            strike_mute_threshold = self.strike_mute_threshold,
+            strike_mute_duration = self.strike_mute_duration,
             cas_enabled = self.cas_enabled,
             bio_check_enabled = self.bio_check_enabled,
             join_check_enabled = self.join_check_enabled,

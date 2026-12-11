@@ -69,6 +69,10 @@ const fn fold_cjk_variant(ch: char) -> char {
         '鈔' => '钞',
         '貼' => '贴',
         '紙' => '纸',
+        '碼' => '码',
+        '幹' => '干',
+        '結' => '结',
+        '閒' => '闲',
         '塊' => '块',
         '財' => '财',
         '資' => '资',
@@ -199,6 +203,12 @@ mod tests {
         assert_eq!(
             compact_text(&normalize_text(contact_contraband)),
             "一手假钞可快递面交可过机"
+        );
+
+        let mule_trad = "幹活一天賺八千 拿碼來收就行 @Ksaao8";
+        assert_eq!(
+            compact_text(&normalize_text(mule_trad)),
+            "干活一天赚八千拿码来收就行ksaao8"
         );
     }
 }

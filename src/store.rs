@@ -22,6 +22,8 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct MemberRecord {
     #[serde(default)]
     pub approved_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub strikes: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub whitelisted: bool,
     #[serde(default)]
@@ -114,6 +116,10 @@ fn default_version() -> u32 {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -289,6 +295,9 @@ impl Store {
         rec.approved_count = rec.approved_count.saturating_add(1);
         rec.updated_at = now_unix();
         let now_trusted = rec.whitelisted || rec.approved_count >= threshold;
+        if now_trusted {
+            rec.strikes = 0;
+        }
         guard.dirty_gen += 1;
         !was_trusted && now_trusted
     }
@@ -315,8 +324,11 @@ impl Store {
                 .entry(member_key(chat_id, user_id))
                 .or_default();
             rec.whitelisted = whitelisted;
-            if whitelisted && rec.approved_count < threshold {
-                rec.approved_count = threshold;
+            if whitelisted {
+                rec.strikes = 0;
+                if rec.approved_count < threshold {
+                    rec.approved_count = threshold;
+                }
             }
             rec.updated_at = now_unix();
             guard.dirty_gen += 1;
@@ -332,6 +344,39 @@ impl Store {
             .remove(&member_key(chat_id, user_id))
             .is_some()
         {
+            guard.dirty_gen += 1;
+        }
+    }
+
+    /// Record a deleted-message violation in `delete` mode: resets `approved_count` to `0`,
+    /// increments `strikes`, and returns the updated cumulative strike count in the current cycle.
+    pub fn record_violation(&self, chat_id: i64, user_id: i64) -> usize {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let rec = guard
+            .data
+            .members
+            .entry(member_key(chat_id, user_id))
+            .or_default();
+        rec.approved_count = 0;
+        rec.whitelisted = false;
+        rec.strikes = rec.strikes.saturating_add(1);
+        rec.updated_at = now_unix();
+        let current = rec.strikes;
+        guard.dirty_gen += 1;
+        current
+    }
+
+    /// Reset a member's strike counter to `0` after completing a cyclic strike auto-mute
+    /// so the next cycle requires another full `strike_mute_threshold` deletions.
+    pub fn clear_strikes(&self, chat_id: i64, user_id: i64) {
+        let mut guard = self.inner.write().expect("store lock poisoned");
+        let key = member_key(chat_id, user_id);
+        if let Some(rec) = guard.data.members.get_mut(&key) {
+            rec.strikes = 0;
+            rec.updated_at = now_unix();
+            if rec.approved_count == 0 && !rec.whitelisted {
+                guard.data.members.remove(&key);
+            }
             guard.dirty_gen += 1;
         }
     }

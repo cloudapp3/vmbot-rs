@@ -200,6 +200,7 @@ impl Lang {
             "inline_bot_card" => t.rule_inline_bot_card,
             "newcomer_media_lock" => t.rule_newcomer_media,
             "sticker_pack_ad" => t.rule_sticker_pack_ad,
+            "handle_funnel" => t.rule_handle_funnel,
             _ => t.rule_other,
         }
     }
@@ -318,6 +319,7 @@ pub struct BotStrings {
     pub status_title: &'static str,
     pub status_threshold_label: &'static str,
     pub status_punish_label: &'static str,
+    pub status_strike_mute_label: &'static str,
     pub status_cas_label: &'static str,
     pub status_bio_label: &'static str,
     pub status_join_label: &'static str,
@@ -363,6 +365,8 @@ impl Lang {
         self,
         threshold: usize,
         punish: PunishAction,
+        strike_mute_threshold: usize,
+        strike_mute_dur_label: &str,
         cas: bool,
         bio: bool,
         join_check: bool,
@@ -371,10 +375,16 @@ impl Lang {
         public_mode: bool,
     ) -> String {
         let b = self.bot();
+        let strike_summary = if strike_mute_threshold == 0 {
+            "off".to_owned()
+        } else {
+            format!("{strike_mute_threshold}x -> {strike_mute_dur_label}")
+        };
         format!(
             "<b>{}</b>\n\
              • {}: <code>{threshold}</code>\n\
              • {}: <code>{punish}</code>\n\
+             • {}: <code>{}</code>\n\
              • {}: <code>{cas}</code>\n\
              • {}: <code>{bio}</code>\n\
              • {}: <code>{join_check}</code>\n\
@@ -385,6 +395,8 @@ impl Lang {
             b.status_title,
             b.status_threshold_label,
             b.status_punish_label,
+            b.status_strike_mute_label,
+            escape_html(&strike_summary),
             b.status_cas_label,
             b.status_bio_label,
             b.status_join_label,
@@ -784,6 +796,7 @@ const BOT_EN: BotStrings = BotStrings {
     status_title: "vmbot-rs Active",
     status_threshold_label: "Trust threshold (clean msgs)",
     status_punish_label: "Punish action",
+    status_strike_mute_label: "Cyclic strike auto-mute",
     status_cas_label: "CAS cloud blacklist",
     status_bio_label: "Newcomer Bio/Channel check",
     status_join_label: "Silent joiner Name/Bio check",
@@ -836,6 +849,7 @@ const BOT_ZH: BotStrings = BotStrings {
     status_title: "vmbot-rs 运行正常",
     status_threshold_label: "信任晋升阈值（正常消息数）",
     status_punish_label: "处置动作",
+    status_strike_mute_label: "累计被删循环禁言",
     status_cas_label: "CAS 云黑名单",
     status_bio_label: "新人主页 Bio/频道核验",
     status_join_label: "进群昵称/简介静默安检",
@@ -888,6 +902,7 @@ const BOT_RU: BotStrings = BotStrings {
     status_title: "vmbot-rs активен",
     status_threshold_label: "Порог доверия (сообщений)",
     status_punish_label: "Режим наказания",
+    status_strike_mute_label: "Циклический авто-мут за удаления",
     status_cas_label: "База CAS антиспам",
     status_bio_label: "Проверка био/канала новичков",
     status_join_label: "Тихая проверка при входе",
@@ -940,6 +955,7 @@ const BOT_ES: BotStrings = BotStrings {
     status_title: "vmbot-rs Activo",
     status_threshold_label: "Umbral de confianza (mensajes)",
     status_punish_label: "Acción de sanción",
+    status_strike_mute_label: "Silencio cíclico por borrados",
     status_cas_label: "Lista negra CAS",
     status_bio_label: "Revisión de Bio/Canal",
     status_join_label: "Revisión silenciosa al entrar",
@@ -992,6 +1008,7 @@ const BOT_JA: BotStrings = BotStrings {
     status_title: "vmbot-rs 稼働中",
     status_threshold_label: "信頼昇格しきい値（通常発言数）",
     status_punish_label: "処置モード",
+    status_strike_mute_label: "累積削除による循環ミュート",
     status_cas_label: "CAS クラウドブラックリスト",
     status_bio_label: "新規メンバー Bio/チャンネル検査",
     status_join_label: "参加時ニックネーム/Bio静默検査",
@@ -1044,6 +1061,7 @@ const BOT_KO: BotStrings = BotStrings {
     status_title: "vmbot-rs 정상 작동 중",
     status_threshold_label: "신뢰 승격 기준 (정상 메시지 수)",
     status_punish_label: "제재 모드",
+    status_strike_mute_label: "누적 삭제 순환 자동 음소거",
     status_cas_label: "CAS 클라우드 블랙리스트",
     status_bio_label: "신규 멤버 프로필/채널 검사",
     status_join_label: "입장 시 닉네임/프로필 무음 검사",
@@ -1096,6 +1114,7 @@ const BOT_PT: BotStrings = BotStrings {
     status_title: "vmbot-rs Ativo",
     status_threshold_label: "Limite de confiança (mensagens)",
     status_punish_label: "Modo de punição",
+    status_strike_mute_label: "Silêncio cíclico por exclusões",
     status_cas_label: "Lista negra CAS",
     status_bio_label: "Verificação de Bio/Canal",
     status_join_label: "Verificação silenciosa ao entrar",
@@ -1148,6 +1167,7 @@ const BOT_DE: BotStrings = BotStrings {
     status_title: "vmbot-rs Aktiv",
     status_threshold_label: "Vertrauensschwelle (Nachrichten)",
     status_punish_label: "Maßnahme",
+    status_strike_mute_label: "Zyklischer Auto-Mute nach Löschungen",
     status_cas_label: "CAS-Sperrliste",
     status_bio_label: "Bio-/Kanalprüfung für Neue",
     status_join_label: "Stille Beitrittsprüfung (Name/Bio)",
@@ -1255,6 +1275,7 @@ pub struct TuiStrings {
     pub rule_inline_bot_card: &'static str,
     pub rule_newcomer_media: &'static str,
     pub rule_sticker_pack_ad: &'static str,
+    pub rule_handle_funnel: &'static str,
     pub rule_other: &'static str,
 }
 
@@ -1332,6 +1353,7 @@ const TUI_EN: TuiStrings = TuiStrings {
     rule_inline_bot_card: "Inline Bot Card",
     rule_newcomer_media: "Newcomer Media Lock",
     rule_sticker_pack_ad: "Sticker-Pack Funnel",
+    rule_handle_funnel: "@Handle Funnel",
     rule_other: "Other Rule",
 };
 
@@ -1409,6 +1431,7 @@ const TUI_ZH: TuiStrings = TuiStrings {
     rule_inline_bot_card: "内联按钮广告卡",
     rule_newcomer_media: "新人未解锁富媒体",
     rule_sticker_pack_ad: "贴纸包标题引流",
+    rule_handle_funnel: "正文@账号引流",
     rule_other: "其他规则",
 };
 
@@ -1486,6 +1509,7 @@ const TUI_RU: TuiStrings = TuiStrings {
     rule_inline_bot_card: "Инлайн-бот спам",
     rule_newcomer_media: "Медиа-лок новичков",
     rule_sticker_pack_ad: "Спам-стикерпак",
+    rule_handle_funnel: "Спам @аккаунтом",
     rule_other: "Другое",
 };
 
@@ -1563,6 +1587,7 @@ const TUI_ES: TuiStrings = TuiStrings {
     rule_inline_bot_card: "Tarjeta bot inline",
     rule_newcomer_media: "Bloqueo multimedia nuevo",
     rule_sticker_pack_ad: "Pack de stickers spam",
+    rule_handle_funnel: "Embudo @usuario",
     rule_other: "Otra regla",
 };
 
@@ -1640,6 +1665,7 @@ const TUI_JA: TuiStrings = TuiStrings {
     rule_inline_bot_card: "インラインBot広告",
     rule_newcomer_media: "新規メディア制限",
     rule_sticker_pack_ad: "広告スタンプパック",
+    rule_handle_funnel: "@ID誘導スパム",
     rule_other: "その他",
 };
 
@@ -1717,6 +1743,7 @@ const TUI_KO: TuiStrings = TuiStrings {
     rule_inline_bot_card: "인라인 봇 카드",
     rule_newcomer_media: "신규 미디어 잠금",
     rule_sticker_pack_ad: "광고 스티커팩",
+    rule_handle_funnel: "@계정 유도 스팸",
     rule_other: "기타 규칙",
 };
 
@@ -1794,6 +1821,7 @@ const TUI_PT: TuiStrings = TuiStrings {
     rule_inline_bot_card: "Cartão bot inline",
     rule_newcomer_media: "Bloqueio de mídia",
     rule_sticker_pack_ad: "Pacote de sticker spam",
+    rule_handle_funnel: "Funil @usuário",
     rule_other: "Outra regra",
 };
 
@@ -1871,6 +1899,7 @@ const TUI_DE: TuiStrings = TuiStrings {
     rule_inline_bot_card: "Inline-Bot-Karte",
     rule_newcomer_media: "Neulings-Mediensperre",
     rule_sticker_pack_ad: "Werbe-Stickerpaket",
+    rule_handle_funnel: "@Handle-Werbung",
     rule_other: "Sonstige",
 };
 

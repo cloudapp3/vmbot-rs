@@ -38,6 +38,8 @@ OPTIONS:
       --trust-threshold <N>            Clean messages required for trust promotion (env: TRUST_THRESHOLD, default: 5)
       --punish <ban|mute|delete>       Enforcement mode on spam hit (env: PUNISH_ACTION, default: ban)
       --mute-duration <DUR>            Mute duration when punish=mute, e.g. 24h, 30m (env: MUTE_DURATION, default: 24h)
+      --strike-mute-threshold <N>      Auto-mute after N deletions in delete mode, cyclic (env: STRIKE_MUTE_THRESHOLD, default: 3)
+      --strike-mute-duration <DUR>     Auto-mute duration on Nth strike, e.g. 7d, 1w (env: STRIKE_MUTE_DURATION, default: 7d)
       --cas <true|false>               Enable Combot Anti-Spam check (env: CAS_ENABLED, default: true)
       --cas-url <URL>                  CAS API base URL (env: CAS_BASE_URL, default: https://api.cas.chat)
       --bio-check <true|false>         Enable newcomer GetChat Bio & PersonalChat inspection (env: BIO_CHECK_ENABLED, default: true)
@@ -146,6 +148,8 @@ pub struct Config {
     pub trust_threshold: usize,
     pub punish_action: PunishAction,
     pub mute_duration: Duration,
+    pub strike_mute_threshold: usize,
+    pub strike_mute_duration: Duration,
     pub cas_enabled: bool,
     pub cas_base_url: String,
     pub bio_check_enabled: bool,
@@ -178,6 +182,8 @@ impl Default for Config {
             trust_threshold: 5,
             punish_action: PunishAction::Ban,
             mute_duration: Duration::from_secs(24 * 3600),
+            strike_mute_threshold: 3,
+            strike_mute_duration: Duration::from_secs(7 * 24 * 3600),
             cas_enabled: true,
             cas_base_url: "https://api.cas.chat".to_owned(),
             bio_check_enabled: true,
@@ -442,6 +448,14 @@ impl Config {
         if let Some(v) = non_empty(getenv("MUTE_DURATION")) {
             cfg.mute_duration = parse_duration_str(&v)?;
         }
+        if let Some(v) = non_empty(getenv("STRIKE_MUTE_THRESHOLD")) {
+            cfg.strike_mute_threshold = v
+                .parse::<usize>()
+                .map_err(|_| format!("invalid STRIKE_MUTE_THRESHOLD {v:?}"))?;
+        }
+        if let Some(v) = non_empty(getenv("STRIKE_MUTE_DURATION")) {
+            cfg.strike_mute_duration = parse_duration_str(&v)?;
+        }
         if let Some(v) = non_empty(getenv("CAS_ENABLED")) {
             cfg.cas_enabled = parse_bool(&v, "CAS_ENABLED")?;
         }
@@ -575,6 +589,17 @@ impl Config {
                     let v = next_val(&flag)?;
                     cfg.mute_duration = parse_duration_str(&v)?;
                 }
+                "-strike-mute-threshold" | "--strike-mute-threshold" => {
+                    let v = next_val(&flag)?;
+                    cfg.strike_mute_threshold = v
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid {flag}: {e}"))?;
+                }
+                "-strike-mute-duration" | "--strike-mute-duration" => {
+                    let v = next_val(&flag)?;
+                    cfg.strike_mute_duration = parse_duration_str(&v)?;
+                }
                 "-cas" | "--cas" => {
                     let v = next_val(&flag)?;
                     cfg.cas_enabled = parse_bool(&v, &flag)?;
@@ -674,6 +699,9 @@ impl Config {
         if self.mute_duration.is_zero() {
             return Err("mute_duration must be > 0".to_owned());
         }
+        if self.strike_mute_threshold > 0 && self.strike_mute_duration.is_zero() {
+            return Err("strike_mute_duration must be > 0".to_owned());
+        }
         if self.workers < 1 {
             return Err("workers must be >= 1".to_owned());
         }
@@ -755,7 +783,21 @@ fn split_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse Go-compatible compound durations such as `24h`, `1h30m`, `5s`, `500ms`.
+/// Format a `Duration` in compact human units (`7d`, `24h`, `30m`, `45s`).
+pub fn format_compact_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs > 0 && secs % 86_400 == 0 {
+        format!("{}d", secs / 86_400)
+    } else if secs > 0 && secs % 3_600 == 0 {
+        format!("{}h", secs / 3_600)
+    } else if secs > 0 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Parse Go-compatible compound durations such as `7d`, `1w`, `24h`, `1h30m`, `5s`, `500ms`.
 pub fn parse_duration_str(raw: &str) -> Result<Duration, String> {
     let mut s = raw.trim();
     if s.is_empty() {
@@ -765,7 +807,7 @@ pub fn parse_duration_str(raw: &str) -> Result<Duration, String> {
     while !s.is_empty() {
         let num_end = s
             .find(|c: char| !c.is_ascii_digit())
-            .ok_or_else(|| format!("duration {raw:?} missing unit (ms, s, m, h, d)"))?;
+            .ok_or_else(|| format!("duration {raw:?} missing unit (ms, s, m, h, d, w)"))?;
         if num_end == 0 {
             return Err(format!("invalid duration {raw:?}"));
         }
@@ -783,6 +825,7 @@ pub fn parse_duration_str(raw: &str) -> Result<Duration, String> {
             "m" => 60_000,
             "h" => 3_600_000,
             "d" => 86_400_000,
+            "w" => 7 * 86_400_000,
             _ => return Err(format!("unsupported duration unit {unit:?} in {raw:?}")),
         };
         total_millis = total_millis

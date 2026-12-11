@@ -23,7 +23,7 @@ use tokio::sync::OnceCell;
 use tracing::warn;
 
 use crate::cas::CasClient;
-use crate::config::{Config, PunishAction};
+use crate::config::{Config, PunishAction, format_compact_duration};
 use crate::detector::{Detector, EvalInput, JoinEvalInput, ProfileInspector, Verdict};
 use crate::format::escape_html;
 use crate::i18n::Lang;
@@ -322,9 +322,12 @@ impl GuardService {
         let lang = self.resolve_lang(scope, user_lang);
         let threshold = self.store.effective_threshold(msg.chat.id);
         let punish = self.effective_punish_action(msg.chat.id);
+        let strike_dur_label = format_compact_duration(self.cfg.strike_mute_duration);
         let text = lang.render_status_html(
             threshold,
             punish,
+            self.cfg.strike_mute_threshold,
+            &strike_dur_label,
             self.cfg.cas_enabled,
             self.cfg.bio_check_enabled,
             self.cfg.join_check_enabled,
@@ -1081,9 +1084,9 @@ impl GuardService {
                 action_taken = String::from("deleted + banned_sender_chat");
             }
         } else if let Some(ref from) = msg.from {
-            self.store.reset_member(chat_id, from.id);
             match punish {
                 PunishAction::Ban => {
+                    self.store.reset_member(chat_id, from.id);
                     reversal_action = Some(("unban", from.id));
                     let params = BanChatMemberParams::new(chat_id, from.id).revoke_messages(true);
                     if self.bot.ban_chat_member(&params).await.is_ok() {
@@ -1091,6 +1094,7 @@ impl GuardService {
                     }
                 }
                 PunishAction::Mute => {
+                    self.store.reset_member(chat_id, from.id);
                     reversal_action = Some(("unmute", from.id));
                     let until = now_unix() + (self.cfg.mute_duration.as_secs() as i64);
                     let params =
@@ -1102,7 +1106,39 @@ impl GuardService {
                     }
                 }
                 PunishAction::Delete => {
-                    reversal_action = Some(("trust", from.id));
+                    let threshold = self.cfg.strike_mute_threshold;
+                    if threshold > 0 {
+                        let strikes = self.store.record_violation(chat_id, from.id);
+                        if strikes >= threshold {
+                            reversal_action = Some(("unmute", from.id));
+                            let dur_label = format_compact_duration(self.cfg.strike_mute_duration);
+                            let until =
+                                now_unix() + (self.cfg.strike_mute_duration.as_secs() as i64);
+                            let params = RestrictChatMemberParams::new(
+                                chat_id,
+                                from.id,
+                                ChatPermissions::default(),
+                            )
+                            .until_date(until);
+                            if self.bot.restrict_chat_member(&params).await.is_ok() {
+                                // Reset strike count to 0 so the next cycle after the 7-day mute
+                                // expires also triggers cleanly on another `threshold` deletions.
+                                self.store.clear_strikes(chat_id, from.id);
+                                action_taken = format!(
+                                    "deleted + strike_muted({strikes}/{threshold}, {dur_label})"
+                                );
+                            } else {
+                                action_taken =
+                                    format!("deleted (strike {strikes}/{threshold}, mute_failed)");
+                            }
+                        } else {
+                            reversal_action = Some(("trust", from.id));
+                            action_taken = format!("deleted (strike {strikes}/{threshold})");
+                        }
+                    } else {
+                        self.store.reset_member(chat_id, from.id);
+                        reversal_action = Some(("trust", from.id));
+                    }
                 }
             }
         }
@@ -2492,5 +2528,201 @@ mod tests {
         let last_audit = audits[1]["text"].as_str().unwrap();
         assert!(last_audit.contains("sticker_pack_ad"));
         assert!(last_audit.contains("fakemoney_pack"));
+    }
+
+    #[tokio::test]
+    async fn e2e_bans_money_mule_ksaao8_spam_in_ban_mode_and_sends_audit_card() {
+        let group_id: i64 = -1009944;
+        let owner_id: i64 = 1000;
+        let spammer_id: i64 = 991100;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Ban,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store, None);
+
+        let spam_upd = decode_update_value(serde_json::json!({
+            "update_id": 4001,
+            "message": {
+                "message_id": 501,
+                "date": 1765000701,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": {
+                    "id": spammer_id,
+                    "is_bot": false,
+                    "first_name": "Kierra",
+                    "last_name": "Kirsten",
+                    "is_premium": true
+                },
+                "text": "干活一天赚八千 拿码来收就行 @Ksaao8",
+                "entities": [
+                    { "type": "mention", "offset": 16, "length": 7 }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+
+        svc.handle_update(spam_upd).await.unwrap();
+
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        let bans = srv.calls_for("banChatMember");
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0]["user_id"], serde_json::json!(spammer_id));
+
+        let audits = srv.calls_for("sendMessage");
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0]["chat_id"], serde_json::json!(owner_id));
+        assert!(
+            audits[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("deleted + banned")
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_delete_mode_three_strikes_mutes_one_week_and_repeats_next_three_strike_cycle() {
+        let group_id: i64 = -1009955;
+        let owner_id: i64 = 1000;
+        let spammer_id: i64 = 776655;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+
+        // Default config in `Delete` mode: `strike_mute_threshold = 3`, `strike_mute_duration = 7d` (604800s)
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Delete,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.strike_mute_threshold, 3);
+        assert_eq!(cfg.strike_mute_duration, Duration::from_secs(7 * 86_400));
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        let send_violation = |seq: i64| {
+            let svc = svc.clone();
+            async move {
+                let upd = decode_update_value(serde_json::json!({
+                    "update_id": 5000 + seq,
+                    "message": {
+                        "message_id": 600 + seq,
+                        "date": 1765001000 + seq,
+                        "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                        "from": { "id": spammer_id, "is_bot": false, "first_name": "RepeatSpammer" },
+                        "text": "干活一天赚八千 拿码来收就行 @Ksaao8"
+                    }
+                }))
+                .await
+                .unwrap();
+                svc.handle_update(upd).await.unwrap();
+            }
+        };
+
+        // --- Cycle 1 ---
+        // Violation 1 -> deleted (strike 1/3), NOT muted yet
+        send_violation(1).await;
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        assert_eq!(srv.calls_for("restrictChatMember").len(), 0);
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 1);
+
+        // Spammer sends 1 clean text message in between -> `approved_count` becomes 1, `strikes` remains 1
+        let clean_between = decode_update_value(serde_json::json!({
+            "update_id": 5099,
+            "message": {
+                "message_id": 699,
+                "date": 1765001002,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": spammer_id, "is_bot": false, "first_name": "RepeatSpammer" },
+                "text": "请问这台机器延迟多少"
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(clean_between).await.unwrap();
+        assert_eq!(
+            store.lookup_member(group_id, spammer_id).0.approved_count,
+            1
+        );
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 1);
+
+        // Violation 2 -> deleted (strike 2/3), `approved_count` reset to 0, still NOT muted
+        send_violation(2).await;
+        assert_eq!(srv.calls_for("deleteMessage").len(), 2);
+        assert_eq!(srv.calls_for("restrictChatMember").len(), 0);
+        assert_eq!(
+            store.lookup_member(group_id, spammer_id).0.approved_count,
+            0
+        );
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 2);
+
+        // Violation 3 -> deleted + auto-muted for 7 days (604,800s), and `strikes` resets to 0!
+        let before_mute = now_unix();
+        send_violation(3).await;
+        assert_eq!(srv.calls_for("deleteMessage").len(), 3);
+        let restricts = srv.calls_for("restrictChatMember");
+        assert_eq!(restricts.len(), 1);
+        let until_1 = restricts[0]["until_date"].as_i64().unwrap();
+        assert!(
+            (until_1 - before_mute - 7 * 86_400).abs() <= 5,
+            "expected 7-day mute until_date, got delta={}",
+            until_1 - before_mute
+        );
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 0);
+
+        // --- Cycle 2 (after 1-week mute expires, another 3 violations mutes for another 1 week!) ---
+        send_violation(4).await;
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 1);
+        assert_eq!(srv.calls_for("restrictChatMember").len(), 1);
+
+        send_violation(5).await;
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 2);
+        assert_eq!(srv.calls_for("restrictChatMember").len(), 1);
+
+        let before_mute_2 = now_unix();
+        send_violation(6).await;
+        assert_eq!(srv.calls_for("deleteMessage").len(), 6);
+        let restricts_2 = srv.calls_for("restrictChatMember");
+        assert_eq!(restricts_2.len(), 2);
+        let until_2 = restricts_2[1]["until_date"].as_i64().unwrap();
+        assert!((until_2 - before_mute_2 - 7 * 86_400).abs() <= 5);
+        assert_eq!(store.lookup_member(group_id, spammer_id).0.strikes, 0);
+
+        // Verify audit cards show `strike 1/3`, `strike 2/3`, and `strike_muted(3/3, 7d)`!
+        let audits = srv.calls_for("sendMessage");
+        assert_eq!(audits.len(), 6);
+        assert!(audits[0]["text"].as_str().unwrap().contains("strike 1/3"));
+        assert!(audits[1]["text"].as_str().unwrap().contains("strike 2/3"));
+        assert!(
+            audits[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("strike_muted(3/3, 7d)")
+        );
+        assert!(
+            audits[5]["text"]
+                .as_str()
+                .unwrap()
+                .contains("strike_muted(3/3, 7d)")
+        );
     }
 }
