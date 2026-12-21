@@ -14,6 +14,11 @@ use tgbot_rs::types::{
     MessageOrigin, MessageOriginChannel, MessageOriginChat, MessageOriginUser, User,
 };
 
+use std::collections::HashSet;
+
+use crate::store::{
+    CompiledChatRules, CustomRuleKind, NewCandidateItem, normalize_custom_rule_value,
+};
 pub use normalize::{compact_text, normalize_text};
 
 pub const RULE_EXTERNAL_REPLY: &str = "external_reply";
@@ -30,6 +35,10 @@ pub const RULE_STICKER_PACK_AD: &str = "sticker_pack_ad";
 pub const RULE_HANDLE_FUNNEL: &str = "handle_funnel";
 pub const RULE_CAS_BAN: &str = "cas_blacklist";
 pub const RULE_PROFILE_BIO_FUNNEL: &str = "profile_bio_channel";
+pub const RULE_CUSTOM_KEYWORD: &str = "custom_keyword";
+pub const RULE_CUSTOM_STICKER: &str = "custom_sticker_blacklist";
+pub const RULE_CUSTOM_HANDLE: &str = "custom_handle_blacklist";
+pub const RULE_MANUAL_SPAM: &str = "manual_spam";
 
 const DEFAULT_MESSAGE_KEYWORDS: &[&str] = &[
     "看我简介",
@@ -414,7 +423,17 @@ impl Detector {
         input: JoinEvalInput<'_>,
         inspector: Option<&I>,
     ) -> Verdict {
-        let name_verdict = self.evaluate_display_name(input.user);
+        self.evaluate_joiner_with_rules(input, None, inspector)
+            .await
+    }
+
+    pub async fn evaluate_joiner_with_rules<I: ProfileInspector>(
+        &self,
+        input: JoinEvalInput<'_>,
+        custom_rules: Option<&CompiledChatRules>,
+        inspector: Option<&I>,
+    ) -> Verdict {
+        let name_verdict = self.evaluate_display_name_with_rules(input.user, custom_rules);
         if name_verdict.spam {
             return name_verdict;
         }
@@ -439,11 +458,12 @@ impl Detector {
         if input.bio_check_enabled
             && let Ok(profile) = insp.fetch_user_profile(input.user.id).await
         {
-            let verdict = self.evaluate_profile(
+            let verdict = self.evaluate_profile_with_rules(
                 &profile,
                 input.user.username.as_deref(),
                 0,
                 input.block_personal_channel,
+                custom_rules,
             );
             if verdict.spam {
                 return verdict;
@@ -455,6 +475,14 @@ impl Detector {
 
     /// Inspect a user's `first_name` + `last_name` for ad billboards (`赚麻了🔥跑进来👍日入1萬`).
     pub fn evaluate_display_name(&self, user: &User) -> Verdict {
+        self.evaluate_display_name_with_rules(user, None)
+    }
+
+    pub fn evaluate_display_name_with_rules(
+        &self,
+        user: &User,
+        custom_rules: Option<&CompiledChatRules>,
+    ) -> Verdict {
         let full_name = match user.last_name.as_deref() {
             Some(last) if !last.trim().is_empty() => {
                 format!("{} {}", user.first_name.trim(), last.trim())
@@ -498,6 +526,27 @@ impl Detector {
             }
         }
 
+        if let Some(cr) = custom_rules {
+            for kw in &cr.block_keywords {
+                if !kw.is_empty() && compact.contains(kw.as_str()) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_KEYWORD,
+                        format!("display name matched custom blocked keyword {kw:?}"),
+                        truncate_chars(&full_name, 100),
+                    );
+                }
+            }
+            for h in extract_external_tg_handles(&full_name, None) {
+                if cr.block_handles.contains(&h) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_HANDLE,
+                        format!("display name matched blacklisted handle @{h}"),
+                        truncate_chars(&full_name, 100),
+                    );
+                }
+            }
+        }
+
         let ext_handles = extract_external_tg_handles(&full_name, user.username.as_deref());
         if !ext_handles.is_empty()
             && (contains_public_tme_link(&norm)
@@ -519,6 +568,15 @@ impl Detector {
     pub async fn evaluate<I: ProfileInspector>(
         &self,
         in_msg: EvalInput<'_>,
+        inspector: Option<&I>,
+    ) -> Verdict {
+        self.evaluate_with_rules(in_msg, None, inspector).await
+    }
+
+    pub async fn evaluate_with_rules<I: ProfileInspector>(
+        &self,
+        in_msg: EvalInput<'_>,
+        custom_rules: Option<&CompiledChatRules>,
         inspector: Option<&I>,
     ) -> Verdict {
         let msg = in_msg.message;
@@ -576,7 +634,7 @@ impl Detector {
         if let Some(ref from) = msg.from
             && !from.is_bot
         {
-            let name_verdict = self.evaluate_display_name(from);
+            let name_verdict = self.evaluate_display_name_with_rules(from, custom_rules);
             if name_verdict.spam {
                 return name_verdict;
             }
@@ -623,18 +681,44 @@ impl Detector {
             }
         }
 
+        // L0-3e: Instant L0 sticker-pack blacklist check (`custom_rules.block_sticker_sets`),
+        // zero Bot API call required even after `media_unlock_messages` is unlocked.
+        if let Some(cr) = custom_rules
+            && let Some(ref sticker) = msg.sticker
+            && let Some(set_name) = sticker
+                .set_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let lower_set = set_name.to_ascii_lowercase();
+            if cr.block_sticker_sets.contains(&lower_set) {
+                return Verdict::hit(
+                    RULE_CUSTOM_STICKER,
+                    format!("sticker pack {set_name:?} is blacklisted"),
+                    format!("set={set_name}"),
+                );
+            }
+        }
+
         let (raw_content, all_entities) = collect_message_text_and_entities(msg, chat_id, linked);
 
-        // L0-4: Disguised `text_link` entities or first-message Telegram invite funnels.
-        for ent in all_entities {
+        // L0-4: Disguised `text_link` entities or first-message Telegram invite funnels
+        // (exempting domains explicitly whitelisted via `allow_domain`).
+        for ent in &all_entities {
             match ent.r#type.as_str() {
                 "text_link" => {
                     if let Some(url) = ent.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-                        return Verdict::hit(
-                            RULE_HIDDEN_LINK,
-                            "untrusted member used disguised text_link entity",
-                            url,
-                        );
+                        let domain_exempt = custom_rules.is_some_and(|cr| {
+                            extract_url_host(url).is_some_and(|h| cr.is_domain_allowed(&h))
+                        });
+                        if !domain_exempt {
+                            return Verdict::hit(
+                                RULE_HIDDEN_LINK,
+                                "untrusted member used disguised text_link entity",
+                                url,
+                            );
+                        }
                     }
                 }
                 "url"
@@ -661,6 +745,40 @@ impl Detector {
                 "first-time speaker posted Telegram channel/invite link",
                 truncate_chars(&raw_content, 120),
             );
+        }
+
+        // L0-4b: Custom group/global handle & keyword blacklists (`/settings` & `/spam`).
+        if let Some(cr) = custom_rules {
+            if !cr.block_handles.is_empty() {
+                let mut handle_pool = extract_external_tg_handles(&raw_content, None);
+                for ent in &all_entities {
+                    if let Some(u) = ent.url.as_deref() {
+                        for h in extract_external_tg_handles(u, None) {
+                            if !handle_pool.contains(&h) {
+                                handle_pool.push(h);
+                            }
+                        }
+                    }
+                }
+                for h in handle_pool {
+                    if cr.block_handles.contains(&h) {
+                        return Verdict::hit(
+                            RULE_CUSTOM_HANDLE,
+                            format!("message references blacklisted handle @{h}"),
+                            truncate_chars(&raw_content, 120),
+                        );
+                    }
+                }
+            }
+            for kw in &cr.block_keywords {
+                if !kw.is_empty() && compacted.contains(kw.as_str()) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_KEYWORD,
+                        format!("matched custom blocked keyword {kw:?}"),
+                        truncate_chars(&raw_content, 120),
+                    );
+                }
+            }
         }
 
         // L0-5: Obfuscation-resistant ad keywords & dynamic profit scam templates.
@@ -734,7 +852,7 @@ impl Detector {
                 .filter(|s| !s.is_empty())
             && let Ok(pack_title) = insp.fetch_sticker_set_title(set_name).await
         {
-            let sv = self.evaluate_sticker_pack(set_name, &pack_title);
+            let sv = self.evaluate_sticker_pack_with_rules(set_name, &pack_title, custom_rules);
             if sv.spam {
                 return sv;
             }
@@ -759,11 +877,12 @@ impl Detector {
         if in_msg.bio_check_enabled
             && let Ok(profile) = insp.fetch_user_profile(from.id).await
         {
-            let verdict = self.evaluate_profile(
+            let verdict = self.evaluate_profile_with_rules(
                 &profile,
                 from.username.as_deref(),
                 in_msg.approved_messages,
                 in_msg.block_personal_channel_first_msg,
+                custom_rules,
             );
             if verdict.spam {
                 return verdict;
@@ -773,17 +892,39 @@ impl Detector {
         Verdict::clean()
     }
 
-    fn evaluate_profile(
+    fn evaluate_profile_with_rules(
         &self,
         profile: &ChatFullInfo,
         own_username: Option<&str>,
         approved_messages: usize,
         block_personal_channel_first_msg: bool,
+        custom_rules: Option<&CompiledChatRules>,
     ) -> Verdict {
         let bio_raw = profile.bio.as_deref().unwrap_or("").trim();
         let bio_norm = normalize_text(bio_raw);
         let bio_compact = compact_text(&bio_norm);
         let effective_own = own_username.or(profile.username.as_deref());
+
+        if let Some(cr) = custom_rules {
+            for kw in &cr.block_keywords {
+                if !kw.is_empty() && bio_compact.contains(kw.as_str()) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_KEYWORD,
+                        format!("newcomer bio matched custom blocked keyword {kw:?}"),
+                        truncate_chars(bio_raw, 120),
+                    );
+                }
+            }
+            for h in extract_external_tg_handles(bio_raw, None) {
+                if cr.block_handles.contains(&h) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_HANDLE,
+                        format!("newcomer bio matched blacklisted handle @{h}"),
+                        truncate_chars(bio_raw, 120),
+                    );
+                }
+            }
+        }
 
         for kw in &self.compact_bio_keywords {
             if !kw.is_empty() && bio_compact.contains(kw.as_str()) {
@@ -870,6 +1011,15 @@ impl Detector {
     /// Inspect a `StickerSet`'s `title` (and `set_name`) for funnel links, contraband keywords,
     /// profit templates, or CTA + `@handle` contact cards (`"直接点此贴纸了解"`).
     pub fn evaluate_sticker_pack(&self, set_name: &str, pack_title: &str) -> Verdict {
+        self.evaluate_sticker_pack_with_rules(set_name, pack_title, None)
+    }
+
+    pub fn evaluate_sticker_pack_with_rules(
+        &self,
+        set_name: &str,
+        pack_title: &str,
+        custom_rules: Option<&CompiledChatRules>,
+    ) -> Verdict {
         let title_trimmed = pack_title.trim();
         if title_trimmed.is_empty() {
             return Verdict::clean();
@@ -906,6 +1056,27 @@ impl Detector {
                     format!("sticker pack title matched spam keyword {kw:?}"),
                     evidence,
                 );
+            }
+        }
+
+        if let Some(cr) = custom_rules {
+            for kw in &cr.block_keywords {
+                if !kw.is_empty() && compact.contains(kw.as_str()) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_KEYWORD,
+                        format!("sticker pack title matched custom blocked keyword {kw:?}"),
+                        evidence,
+                    );
+                }
+            }
+            for h in extract_external_tg_handles(title_trimmed, None) {
+                if cr.block_handles.contains(&h) {
+                    return Verdict::hit(
+                        RULE_CUSTOM_HANDLE,
+                        format!("sticker pack title matched blacklisted handle @{h}"),
+                        evidence,
+                    );
+                }
             }
         }
 
@@ -1547,6 +1718,203 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
     let prefix: String = trimmed.chars().take(max_chars).collect();
     format!("{prefix}…")
+}
+
+/// Extract normalized ASCII hostname from an HTTP(S) URL.
+pub fn extract_url_host(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| {
+            if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+                Some(&trimmed[8..])
+            } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+                Some(&trimmed[7..])
+            } else {
+                None
+            }
+        })?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()?
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    if host.len() >= 4 && host.contains('.') {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+const PUBLIC_INFRA_DOMAINS: &[&str] = &[
+    "t.me",
+    "telegram.me",
+    "telegram.org",
+    "github.com",
+    "githubusercontent.com",
+    "gitlab.com",
+    "google.com",
+    "youtube.com",
+    "youtu.be",
+    "x.com",
+    "twitter.com",
+    "cloudflare.com",
+    "wikipedia.org",
+];
+
+/// Extract anti-poisoning `/spam` report candidates from a reported message plus optional
+/// inline admin keywords (`/spam 拿码来收`), capping suggested click-to-blacklist items
+/// while never blindly blacklisting full natural-language sentences.
+pub fn extract_spam_candidates(
+    target_msg: &Message,
+    inline_args: &str,
+    excluded_handles_lower: &HashSet<String>,
+    compiled_rules: &CompiledChatRules,
+) -> Vec<NewCandidateItem> {
+    let mut out: Vec<NewCandidateItem> = Vec::new();
+    let mut seen: HashSet<(CustomRuleKind, String)> = HashSet::new();
+
+    // 1) Explicit admin inline keywords (`/spam 车队收码, 供码`) -> auto-applied immediately!
+    for token in inline_args.split([',', '，', ';', '；', '\n']) {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok((raw_val, norm_val)) =
+            normalize_custom_rule_value(CustomRuleKind::BlockKeyword, t)
+            && seen.insert((CustomRuleKind::BlockKeyword, norm_val.clone()))
+        {
+            out.push(NewCandidateItem {
+                kind: CustomRuleKind::BlockKeyword,
+                raw_value: raw_val,
+                norm_value: norm_val,
+                auto_apply: true,
+            });
+        }
+    }
+
+    let mut pending_suggestions = 0usize;
+    let max_suggestions = 4usize;
+
+    // 2) High-precision sticker pack `set_name`
+    if let Some(ref sticker) = target_msg.sticker
+        && let Some(set_name) = sticker
+            .set_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Ok((raw_val, norm_val)) =
+            normalize_custom_rule_value(CustomRuleKind::BlockStickerSet, set_name)
+        && seen.insert((CustomRuleKind::BlockStickerSet, norm_val.clone()))
+    {
+        out.push(NewCandidateItem {
+            kind: CustomRuleKind::BlockStickerSet,
+            raw_value: raw_val,
+            norm_value: norm_val,
+            auto_apply: false,
+        });
+        pending_suggestions += 1;
+    }
+
+    let (raw_content, all_entities) =
+        collect_message_text_and_entities(target_msg, target_msg.chat.id, None);
+
+    // 3) External Telegram `@handle` & `t.me/<slug>` funnel accounts
+    let mut handles = extract_external_tg_handles(&raw_content, None);
+    for ent in &all_entities {
+        if let Some(u) = ent.url.as_deref() {
+            for h in extract_external_tg_handles(u, None) {
+                if !handles.contains(&h) {
+                    handles.push(h);
+                }
+            }
+        }
+    }
+    for h in handles {
+        if pending_suggestions >= max_suggestions {
+            break;
+        }
+        if excluded_handles_lower.contains(&h) {
+            continue;
+        }
+        if let Ok((raw_val, norm_val)) =
+            normalize_custom_rule_value(CustomRuleKind::BlockHandle, &h)
+            && seen.insert((CustomRuleKind::BlockHandle, norm_val.clone()))
+        {
+            out.push(NewCandidateItem {
+                kind: CustomRuleKind::BlockHandle,
+                raw_value: raw_val,
+                norm_value: norm_val,
+                auto_apply: false,
+            });
+            pending_suggestions += 1;
+        }
+    }
+
+    // 4) External promotional domains in URLs / `text_link`s / inline buttons
+    let mut raw_urls: Vec<String> = Vec::new();
+    for token in raw_content.split_whitespace() {
+        if token.starts_with("http://") || token.starts_with("https://") {
+            raw_urls.push(
+                token
+                    .trim_matches(|c: char| {
+                        matches!(
+                            c,
+                            '(' | ')'
+                                | '['
+                                | ']'
+                                | '<'
+                                | '>'
+                                | '"'
+                                | '\''
+                                | ','
+                                | '，'
+                                | '。'
+                                | '！'
+                                | '!'
+                        )
+                    })
+                    .to_owned(),
+            );
+        }
+    }
+    for ent in &all_entities {
+        if let Some(u) = ent.url.as_deref() {
+            raw_urls.push(u.to_owned());
+        }
+    }
+    for u in raw_urls {
+        if pending_suggestions >= max_suggestions {
+            break;
+        }
+        let Some(host) = extract_url_host(&u) else {
+            continue;
+        };
+        let is_public_infra = PUBLIC_INFRA_DOMAINS
+            .iter()
+            .any(|&d| host == d || (host.len() > d.len() && host.ends_with(&format!(".{d}"))));
+        if is_public_infra || compiled_rules.is_domain_allowed(&host) {
+            continue;
+        }
+        if let Ok((raw_val, norm_val)) =
+            normalize_custom_rule_value(CustomRuleKind::BlockKeyword, &host)
+            && seen.insert((CustomRuleKind::BlockKeyword, norm_val.clone()))
+        {
+            out.push(NewCandidateItem {
+                kind: CustomRuleKind::BlockKeyword,
+                raw_value: raw_val,
+                norm_value: norm_val,
+                auto_apply: false,
+            });
+            pending_suggestions += 1;
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -2410,5 +2778,145 @@ mod tests {
                 v_clean
             );
         }
+    }
+
+    #[tokio::test]
+    async fn custom_rules_exempt_allowed_domains_and_block_blacklisted_stickers_handles_and_keywords()
+     {
+        let detector = Detector::new(&[]);
+        let mut cr = CompiledChatRules::default();
+        cr.allow_domains.insert("bestcheapvps.org".into());
+        cr.block_sticker_sets.insert("fakemoney88_by_bot".into());
+        cr.block_handles.insert("ksaao8".into());
+        cr.block_keywords.push("专车接码".into());
+
+        // 1) Whitelisted domain in `text_link` is exempted for untrusted newcomer!
+        let allowed_link_msg = decode_msg(serde_json::json!({
+            "message_id": 401,
+            "date": 1765000700,
+            "chat": { "id": -100100, "type": "supergroup" },
+            "from": { "id": 8801, "is_bot": false, "first_name": "Buyer" },
+            "text": "查看评测详情",
+            "entities": [
+                { "type": "text_link", "offset": 0, "length": 6, "url": "https://ip.bestcheapvps.org/route" }
+            ]
+        }))
+        .await;
+        let v_allowed = detector
+            .evaluate_with_rules::<StubInspector>(
+                EvalInput {
+                    message: &allowed_link_msg,
+                    linked_chat_id: None,
+                    chat_meta_complete: true,
+                    approved_messages: 0,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    sticker_check_enabled: true,
+                    media_unlock_messages: 2,
+                    block_personal_channel_first_msg: true,
+                    allow_remote_l1: false,
+                },
+                Some(&cr),
+                None,
+            )
+            .await;
+        assert!(
+            !v_allowed.spam,
+            "allowed domain text_link should pass: {v_allowed:?}"
+        );
+
+        // 2) Blacklisted sticker pack blocked at L0 even with `allow_remote_l1 = false` and `approved_messages = 3`!
+        let bad_sticker = decode_msg(serde_json::json!({
+            "message_id": 402,
+            "date": 1765000701,
+            "chat": { "id": -100100, "type": "supergroup" },
+            "from": { "id": 8802, "is_bot": false, "first_name": "Mule" },
+            "sticker": {
+                "file_id": "f1",
+                "file_unique_id": "u1",
+                "type": "regular",
+                "width": 512,
+                "height": 512,
+                "is_animated": false,
+                "is_video": false,
+                "set_name": "FakeMoney88_by_bot"
+            }
+        }))
+        .await;
+        let v_stk = detector
+            .evaluate_with_rules::<StubInspector>(
+                EvalInput {
+                    message: &bad_sticker,
+                    linked_chat_id: None,
+                    chat_meta_complete: true,
+                    approved_messages: 3,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    sticker_check_enabled: false,
+                    media_unlock_messages: 2,
+                    block_personal_channel_first_msg: true,
+                    allow_remote_l1: false,
+                },
+                Some(&cr),
+                None,
+            )
+            .await;
+        assert!(v_stk.spam);
+        assert_eq!(v_stk.rule, RULE_CUSTOM_STICKER);
+
+        // 3) Blacklisted `@Ksaao8` blocked even with ZERO inducement keywords!
+        let bare_handle = decode_msg(serde_json::json!({
+            "message_id": 403,
+            "date": 1765000702,
+            "chat": { "id": -100100, "type": "supergroup" },
+            "from": { "id": 8803, "is_bot": false, "first_name": "Mule2" },
+            "text": "有需要直接找 @Ksaao8"
+        }))
+        .await;
+        let v_hdl = detector
+            .evaluate_with_rules::<StubInspector>(
+                EvalInput {
+                    message: &bare_handle,
+                    linked_chat_id: None,
+                    chat_meta_complete: true,
+                    approved_messages: 2,
+                    cas_enabled: false,
+                    bio_check_enabled: false,
+                    sticker_check_enabled: true,
+                    media_unlock_messages: 2,
+                    block_personal_channel_first_msg: true,
+                    allow_remote_l1: false,
+                },
+                Some(&cr),
+                None,
+            )
+            .await;
+        assert!(v_hdl.spam);
+        assert_eq!(v_hdl.rule, RULE_CUSTOM_HANDLE);
+
+        // 4) Candidate extractor pulls inline keyword (auto_apply=true), sticker set, handle, and promo domain without poisoning normal text!
+        let reported = decode_msg(serde_json::json!({
+            "message_id": 404,
+            "date": 1765000703,
+            "chat": { "id": -100100, "type": "supergroup" },
+            "from": { "id": 8804, "is_bot": false, "first_name": "Spam" },
+            "text": "便宜美西 VPS 联系 @scam_boss99 @group_admin https://pay888.vip/deal https://bestcheapvps.org"
+        }))
+        .await;
+        let mut excluded = HashSet::new();
+        excluded.insert("group_admin".to_owned());
+        let cands = extract_spam_candidates(&reported, "车队代收", &excluded, &cr);
+        assert_eq!(cands.len(), 3);
+        assert!(cands[0].auto_apply && cands[0].norm_value == "车队代收");
+        assert!(
+            !cands[1].auto_apply
+                && cands[1].kind == CustomRuleKind::BlockHandle
+                && cands[1].norm_value == "scam_boss99"
+        );
+        assert!(
+            !cands[2].auto_apply
+                && cands[2].kind == CustomRuleKind::BlockKeyword
+                && cands[2].raw_value == "pay888.vip"
+        );
     }
 }

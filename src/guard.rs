@@ -24,12 +24,21 @@ use tracing::warn;
 
 use crate::cas::CasClient;
 use crate::config::{Config, PunishAction, format_compact_duration};
-use crate::detector::{Detector, EvalInput, JoinEvalInput, ProfileInspector, Verdict};
+use crate::detector::{
+    Detector, EvalInput, JoinEvalInput, ProfileInspector, RULE_MANUAL_SPAM, Verdict,
+    extract_spam_candidates,
+};
 use crate::format::escape_html;
 use crate::i18n::Lang;
 use crate::runtime::{
     ChatMemberJoinMeta, IncomingUpdate, MyChatMemberMeta, RawChatMember, UpdateKind,
     UpdateProcessor, call_stack_safe,
+};
+use crate::settings::{
+    EffectiveGroupPolicy, VmsAction, build_start_settings_keyboard, parse_force_reply_anchor,
+    parse_vms_callback, render_force_reply_prompt, render_group_picker, render_group_redirect_hint,
+    render_group_rules_panel, render_group_settings_panel, render_spam_report_buttons,
+    render_spam_report_card, settings_shortcut_button,
 };
 use crate::store::Store;
 
@@ -44,6 +53,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(10);
 struct CachedChatMeta {
     linked_chat_id: Option<i64>,
     admins: HashSet<i64>,
+    admin_usernames: HashSet<String>,
     /// `true` only when `getChat` succeeded so we know whether a `linked_chat_id` exists.
     complete: bool,
     expires_at: Option<Instant>,
@@ -123,9 +133,17 @@ impl GuardService {
             let args = cmd.args.to_owned();
             match name_lower.as_str() {
                 "start" => {
-                    if self.handle_start(&upd).await? {
+                    if self.handle_start(&upd, &args).await? {
                         return Ok(());
                     }
+                }
+                "settings" | "config" => {
+                    self.handle_settings_command(&upd, &args).await?;
+                    return Ok(());
+                }
+                "spam" => {
+                    self.handle_spam_command(&upd, &args).await?;
+                    return Ok(());
                 }
                 "status" => {
                     self.handle_status(&upd).await?;
@@ -155,13 +173,31 @@ impl GuardService {
             }
         }
 
-        // Priority -10: Audit card callback queries
+        // Priority -15: Stateless private `ForceReply` (`#vmcfg:<chat_id>:<kind>`) rule submission
+        if upd.kind == UpdateKind::Message
+            && let Some(msg) = upd.effective_message()
+            && msg.chat.r#type == "private"
+            && let Some(ref reply) = msg.reply_to_message
+            && let Some(prompt_txt) = reply.text.as_deref().or(reply.caption.as_deref())
+            && let Some((target_cid, rule_kind)) = parse_force_reply_anchor(prompt_txt)
+        {
+            self.handle_force_reply_rule_input(msg, target_cid, rule_kind)
+                .await?;
+            return Ok(());
+        }
+
+        // Priority -10: Audit (`vmb:`) & self-service settings/spam (`vms:`) callback queries
         if upd.kind == UpdateKind::CallbackQuery
             && let Some(ref cb) = upd.update.callback_query
-            && cb.data.as_deref().is_some_and(|d| d.starts_with("vmb:"))
         {
-            self.handle_audit_callback(&upd, cb).await?;
-            return Ok(());
+            if cb.data.as_deref().is_some_and(|d| d.starts_with("vmb:")) {
+                self.handle_audit_callback(&upd, cb).await?;
+                return Ok(());
+            }
+            if cb.data.as_deref().is_some_and(|d| d.starts_with("vms:")) {
+                self.handle_settings_callback(&upd, cb).await?;
+                return Ok(());
+            }
         }
 
         // Priority -5: Bot membership lifecycle (`my_chat_member`)
@@ -199,6 +235,16 @@ impl GuardService {
             .chat_policy(chat_id)
             .punish_action
             .unwrap_or(self.cfg.punish_action)
+    }
+
+    fn effective_group_policy(
+        &self,
+        chat_id: i64,
+        user_lang: Option<&str>,
+    ) -> EffectiveGroupPolicy {
+        let pol = self.store.chat_policy(chat_id);
+        let fallback_lang = self.resolve_lang(Some(chat_id), user_lang);
+        EffectiveGroupPolicy::resolve(&self.cfg, &pol, fallback_lang)
     }
 
     async fn effective_audit_chat_id(&self, group_chat_id: i64) -> Option<i64> {
@@ -250,6 +296,26 @@ impl GuardService {
         disable_preview: bool,
         markup: Option<InlineKeyboardMarkup>,
     ) -> Result<(), tgbot_rs::Error> {
+        let _ = self
+            .send_html_with_reply_markup(
+                chat_id,
+                thread_id,
+                text,
+                disable_preview,
+                markup.map(ReplyMarkup::InlineKeyboardMarkup),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_html_with_reply_markup(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        text: String,
+        disable_preview: bool,
+        markup: Option<ReplyMarkup>,
+    ) -> Result<Box<Message>, tgbot_rs::Error> {
         let mut params = SendMessageParams::new(chat_id, text).parse_mode("HTML");
         if let Some(tid) = thread_id.filter(|id| *id != 0) {
             params = params.message_thread_id(tid);
@@ -260,11 +326,10 @@ impl GuardService {
                 ..Default::default()
             });
         }
-        if let Some(kb) = markup {
-            params = params.reply_markup(ReplyMarkup::InlineKeyboardMarkup(kb));
+        if let Some(rm) = markup {
+            params = params.reply_markup(rm);
         }
-        let _: Box<Message> = call_stack_safe(&self.bot, "sendMessage", &params).await?;
-        Ok(())
+        call_stack_safe(&self.bot, "sendMessage", &params).await
     }
 
     /// Resolve reply language: per-group `/lang` override > sender Telegram `language_code` > `DEFAULT_LANG`.
@@ -282,7 +347,11 @@ impl GuardService {
         self.cfg.default_lang
     }
 
-    async fn handle_start(&self, upd: &IncomingUpdate) -> Result<bool, tgbot_rs::Error> {
+    async fn handle_start(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<bool, tgbot_rs::Error> {
         let Some(msg) = upd.effective_message() else {
             return Ok(false);
         };
@@ -291,12 +360,39 @@ impl GuardService {
         }
         let user_lang = msg.from.as_ref().and_then(|u| u.language_code.as_deref());
         let lang = self.resolve_lang(None, user_lang);
+
+        // Deep-Link jump from group `/settings`: `/start cfg_-1001987654321`
+        if let Some(cid_raw) = args.trim().strip_prefix("cfg_")
+            && let Ok(target_cid) = cid_raw.parse::<i64>()
+            && target_cid < 0
+            && let Some(ref from) = msg.from
+        {
+            if !self.can_restrict_in_group_live(target_cid, from.id).await {
+                self.send_html_message(
+                    msg.chat.id,
+                    None,
+                    lang.bot().cb_no_permission.to_owned(),
+                    true,
+                    None,
+                )
+                .await?;
+                return Ok(true);
+            }
+            let (html, kb) = self
+                .build_group_settings_view(target_cid, user_lang, msg.chat.id)
+                .await;
+            self.send_html_message(msg.chat.id, None, html, true, Some(kb))
+                .await?;
+            return Ok(true);
+        }
+
+        let kb = build_start_settings_keyboard(lang);
         self.send_html_message(
             msg.chat.id,
             None,
             lang.bot().start_html.to_owned(),
             true,
-            None,
+            Some(kb),
         )
         .await?;
         Ok(true)
@@ -313,6 +409,8 @@ impl GuardService {
             if !self.is_operator_or_group_admin(msg.chat.id, from.id).await {
                 return Ok(());
             }
+            self.store
+                .register_chat(msg.chat.id, msg.chat.title.as_deref());
             Some(msg.chat.id)
         } else {
             None
@@ -320,21 +418,32 @@ impl GuardService {
 
         let user_lang = msg.from.as_ref().and_then(|u| u.language_code.as_deref());
         let lang = self.resolve_lang(scope, user_lang);
-        let threshold = self.store.effective_threshold(msg.chat.id);
-        let punish = self.effective_punish_action(msg.chat.id);
-        let strike_dur_label = format_compact_duration(self.cfg.strike_mute_duration);
-        let text = lang.render_status_html(
-            threshold,
-            punish,
-            self.cfg.strike_mute_threshold,
+        let eff = self.effective_group_policy(msg.chat.id, user_lang);
+        let strike_dur_label = format_compact_duration(eff.strike_mute_duration);
+        let mut text = lang.render_status_html(
+            eff.trust_threshold,
+            eff.punish_action,
+            eff.strike_mute_threshold,
             &strike_dur_label,
-            self.cfg.cas_enabled,
-            self.cfg.bio_check_enabled,
-            self.cfg.join_check_enabled,
-            self.cfg.sticker_check_enabled,
-            self.cfg.media_unlock_messages,
+            eff.cas_enabled,
+            eff.bio_check_enabled,
+            eff.join_check_enabled,
+            eff.clean_service_msg_enabled,
+            eff.sticker_check_enabled,
+            eff.media_unlock_messages,
             self.cfg.public_mode,
         );
+        if let Some(cid) = scope {
+            let (grp_rules, glob_rules) = self.store.count_effective_custom_rules(cid);
+            if grp_rules > 0 || glob_rules > 0 {
+                let extra_line = if lang == Lang::Zh {
+                    format!("\n• 自定义黑白规则: <code>{grp_rules} (全局 +{glob_rules})</code>")
+                } else {
+                    format!("\n• Custom rules: <code>{grp_rules} (global +{glob_rules})</code>")
+                };
+                text.push_str(&extra_line);
+            }
+        }
         self.send_html_message(msg.chat.id, msg.message_thread_id, text, true, None)
             .await
     }
@@ -682,6 +791,8 @@ impl GuardService {
                 }
             }
             "member" | "restricted" => {
+                self.store
+                    .register_chat(chat_id, meta.chat.title.as_deref());
                 if matches!(meta.old_status.as_str(), "left" | "kicked") {
                     let hint = lang.render_join_onboarding_hint(chat_id);
                     let _ = self
@@ -690,6 +801,8 @@ impl GuardService {
                 }
             }
             "administrator" => {
+                self.store
+                    .register_chat(chat_id, meta.chat.title.as_deref());
                 if let Ok(mut guard) = self.chat_meta.write() {
                     guard.remove(&chat_id);
                 }
@@ -709,7 +822,8 @@ impl GuardService {
         &self,
         cm: &ChatMemberJoinMeta,
     ) -> Result<(), tgbot_rs::Error> {
-        if !self.cfg.join_check_enabled {
+        let eff = self.effective_group_policy(cm.chat.id, None);
+        if !eff.join_check_enabled {
             return Ok(());
         }
         if !matches!(cm.chat.r#type.as_str(), "group" | "supergroup") || !cm.is_fresh_join() {
@@ -783,17 +897,20 @@ impl GuardService {
                 continue;
             }
 
+            let eff = self.effective_group_policy(chat_id, None);
+            let compiled_rules = self.store.compiled_rules(chat_id);
             let allow_remote_l1 = self.allow_l1_lookup(chat_id);
             let verdict = self
                 .detector
-                .evaluate_joiner(
+                .evaluate_joiner_with_rules(
                     JoinEvalInput {
                         user,
-                        cas_enabled: self.cfg.cas_enabled,
-                        bio_check_enabled: self.cfg.bio_check_enabled,
+                        cas_enabled: eff.cas_enabled,
+                        bio_check_enabled: eff.bio_check_enabled,
                         block_personal_channel: self.cfg.block_personal_channel_on_first_msg,
                         allow_remote_l1,
                     },
+                    Some(&compiled_rules),
                     Some(self),
                 )
                 .await;
@@ -937,18 +1054,21 @@ impl GuardService {
         let unban_cb = format!("vmb:{}:{chat_id}:{}", reversal.0, reversal.1);
         let keep_cb = format!("vmb:keep:{chat_id}:0");
         let kb = InlineKeyboardMarkup {
-            inline_keyboard: vec![vec![
-                InlineKeyboardButton {
-                    text: b.btn_recover.to_owned(),
-                    callback_data: Some(unban_cb),
-                    ..Default::default()
-                },
-                InlineKeyboardButton {
-                    text: b.btn_keep.to_owned(),
-                    callback_data: Some(keep_cb),
-                    ..Default::default()
-                },
-            ]],
+            inline_keyboard: vec![
+                vec![
+                    InlineKeyboardButton {
+                        text: b.btn_recover.to_owned(),
+                        callback_data: Some(unban_cb),
+                        ..Default::default()
+                    },
+                    InlineKeyboardButton {
+                        text: b.btn_keep.to_owned(),
+                        callback_data: Some(keep_cb),
+                        ..Default::default()
+                    },
+                ],
+                vec![settings_shortcut_button(lang, chat_id)],
+            ],
             force_reply: None,
         };
 
@@ -965,19 +1085,51 @@ impl GuardService {
         kind: UpdateKind,
         msg: &Message,
     ) -> Result<(), tgbot_rs::Error> {
-        if self.cfg.join_check_enabled
+        self.store
+            .register_chat(msg.chat.id, msg.chat.title.as_deref());
+        let eff = self.effective_group_policy(msg.chat.id, None);
+        let should_clean_join_leave = eff.clean_service_msg_enabled
+            && kind == UpdateKind::Message
+            && is_join_or_leave_service_message(msg);
+
+        if eff.join_check_enabled
             && kind == UpdateKind::Message
             && let Some(ref joined) = msg.new_chat_members
             && !joined.is_empty()
         {
+            // When `should_clean_join_leave` is enabled, omit `join_service_msg_id` here so
+            // spam-join enforcement won't delete the same service banner a second time.
+            let banner_for_spam_only = (!should_clean_join_leave).then_some(msg.message_id);
             self.inspect_joining_users(
                 msg.chat.id,
                 msg.chat.title.as_deref(),
                 msg.from.as_ref().map(|u| u.id),
-                Some(msg.message_id),
+                banner_for_spam_only,
                 joined,
             )
             .await;
+        }
+
+        if should_clean_join_leave {
+            let bot_self_leaving = match (msg.left_chat_member.as_ref(), self.bot_identity().await)
+            {
+                (Some(left), Some(me)) => left.id == me.id,
+                _ => false,
+            };
+            if !bot_self_leaving
+                && let Err(err) = self
+                    .bot
+                    .delete_message(&DeleteMessageParams::new(msg.chat.id, msg.message_id))
+                    .await
+            {
+                tracing::debug!(
+                    chat_id = msg.chat.id,
+                    message_id = msg.message_id,
+                    error = %err,
+                    "delete join/leave service banner skipped or lacked permission"
+                );
+            }
+            return Ok(());
         }
 
         if is_pure_service_event(msg) {
@@ -1020,22 +1172,24 @@ impl GuardService {
             approved_count = rec.approved_count;
         }
 
+        let compiled_rules = self.store.compiled_rules(msg.chat.id);
         let allow_remote_l1 = self.allow_l1_lookup(msg.chat.id);
         let verdict = self
             .detector
-            .evaluate(
+            .evaluate_with_rules(
                 EvalInput {
                     message: msg,
                     linked_chat_id: meta.linked_chat_id,
                     chat_meta_complete: meta.complete,
                     approved_messages: approved_count,
-                    cas_enabled: self.cfg.cas_enabled,
-                    bio_check_enabled: self.cfg.bio_check_enabled,
-                    sticker_check_enabled: self.cfg.sticker_check_enabled,
-                    media_unlock_messages: self.cfg.media_unlock_messages,
+                    cas_enabled: eff.cas_enabled,
+                    bio_check_enabled: eff.bio_check_enabled,
+                    sticker_check_enabled: eff.sticker_check_enabled,
+                    media_unlock_messages: eff.media_unlock_messages,
                     block_personal_channel_first_msg: self.cfg.block_personal_channel_on_first_msg,
                     allow_remote_l1,
                 },
+                Some(&compiled_rules),
                 Some(self),
             )
             .await;
@@ -1106,14 +1260,14 @@ impl GuardService {
                     }
                 }
                 PunishAction::Delete => {
-                    let threshold = self.cfg.strike_mute_threshold;
+                    let eff = self.effective_group_policy(chat_id, None);
+                    let threshold = eff.strike_mute_threshold;
                     if threshold > 0 {
                         let strikes = self.store.record_violation(chat_id, from.id);
                         if strikes >= threshold {
                             reversal_action = Some(("unmute", from.id));
-                            let dur_label = format_compact_duration(self.cfg.strike_mute_duration);
-                            let until =
-                                now_unix() + (self.cfg.strike_mute_duration.as_secs() as i64);
+                            let dur_label = format_compact_duration(eff.strike_mute_duration);
+                            let until = now_unix() + (eff.strike_mute_duration.as_secs() as i64);
                             let params = RestrictChatMemberParams::new(
                                 chat_id,
                                 from.id,
@@ -1257,7 +1411,10 @@ impl GuardService {
             ..Default::default()
         };
         let kb = InlineKeyboardMarkup {
-            inline_keyboard: vec![vec![btn_recover, btn_keep]],
+            inline_keyboard: vec![
+                vec![btn_recover, btn_keep],
+                vec![settings_shortcut_button(lang, msg.chat.id)],
+            ],
             force_reply: None,
         };
         (html, Some(kb))
@@ -1413,6 +1570,837 @@ impl GuardService {
         Ok(())
     }
 
+    async fn build_group_settings_view(
+        &self,
+        chat_id: i64,
+        user_lang: Option<&str>,
+        viewer_dm_id: i64,
+    ) -> (String, InlineKeyboardMarkup) {
+        let ui_lang = self.resolve_lang(Some(chat_id), user_lang);
+        let eff = self.effective_group_policy(chat_id, user_lang);
+        let mut title = self.store.chat_title(chat_id);
+        if title.is_none()
+            && let Ok(full) = call_stack_safe::<_, ChatFullInfo>(
+                &self.bot,
+                "getChat",
+                &GetChatParams::new(chat_id),
+            )
+            .await
+            && let Some(t) = full.title.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            self.store.register_chat(chat_id, Some(t));
+            title = Some(t.to_owned());
+        }
+        let rule_counts = self.store.count_effective_custom_rules(chat_id);
+        render_group_settings_panel(
+            ui_lang,
+            chat_id,
+            title.as_deref(),
+            &eff,
+            rule_counts,
+            viewer_dm_id,
+        )
+    }
+
+    async fn list_manageable_groups(&self, user_id: i64) -> Vec<(i64, String)> {
+        let all = self.store.known_groups();
+        if self.cfg.owner_ids.contains(&user_id) {
+            return all;
+        }
+        let mut out = Vec::new();
+        for (cid, title) in all {
+            if self.can_restrict_in_group_live(cid, user_id).await {
+                out.push((cid, title));
+            }
+        }
+        out
+    }
+
+    async fn handle_settings_command(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
+        };
+        let Some(ref from) = msg.from else {
+            return Ok(());
+        };
+        let user_lang = from.language_code.as_deref();
+
+        if msg.chat.r#type != "private" {
+            if !self.can_restrict_in_group_live(msg.chat.id, from.id).await {
+                return Ok(());
+            }
+            self.store
+                .register_chat(msg.chat.id, msg.chat.title.as_deref());
+            let _ = self
+                .bot
+                .delete_message(&DeleteMessageParams::new(msg.chat.id, msg.message_id))
+                .await;
+
+            let lang = self.resolve_lang(Some(msg.chat.id), user_lang);
+            let bot_uname = self
+                .bot_identity()
+                .await
+                .and_then(|u| u.username.as_deref());
+            let (hint_text, markup) = render_group_redirect_hint(lang, msg.chat.id, bot_uname);
+            if markup.is_none() {
+                let (dm_html, dm_kb) = self
+                    .build_group_settings_view(msg.chat.id, user_lang, from.id)
+                    .await;
+                let _ = self
+                    .send_html_message(from.id, None, dm_html, true, Some(dm_kb))
+                    .await;
+            }
+
+            if let Ok(sent_msg) = self
+                .send_html_with_reply_markup(
+                    msg.chat.id,
+                    msg.message_thread_id,
+                    hint_text,
+                    true,
+                    markup.map(ReplyMarkup::InlineKeyboardMarkup),
+                )
+                .await
+            {
+                let bot_clone = self.bot.clone();
+                let cid = msg.chat.id;
+                let mid = sent_msg.message_id;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    let _ = bot_clone
+                        .delete_message(&DeleteMessageParams::new(cid, mid))
+                        .await;
+                });
+            }
+            return Ok(());
+        }
+
+        let trimmed = args.trim();
+        if !trimmed.is_empty()
+            && let Ok(target_cid) = trimmed.parse::<i64>()
+            && target_cid < 0
+        {
+            let lang = self.resolve_lang(Some(target_cid), user_lang);
+            if !self.can_restrict_in_group_live(target_cid, from.id).await {
+                return self
+                    .send_html_message(
+                        msg.chat.id,
+                        None,
+                        lang.bot().cb_no_permission.to_owned(),
+                        true,
+                        None,
+                    )
+                    .await;
+            }
+            let (html, kb) = self
+                .build_group_settings_view(target_cid, user_lang, msg.chat.id)
+                .await;
+            return self
+                .send_html_message(msg.chat.id, None, html, true, Some(kb))
+                .await;
+        }
+
+        let lang = self.resolve_lang(None, user_lang);
+        let groups = self.list_manageable_groups(from.id).await;
+        let (html, kb) = render_group_picker(lang, &groups, 0);
+        self.send_html_message(msg.chat.id, None, html, true, Some(kb))
+            .await
+    }
+
+    async fn handle_force_reply_rule_input(
+        &self,
+        msg: &Message,
+        target_cid: i64,
+        kind: crate::store::CustomRuleKind,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(ref from) = msg.from else {
+            return Ok(());
+        };
+        let user_lang = from.language_code.as_deref();
+        let lang = self.resolve_lang(Some(target_cid), user_lang);
+
+        if !self.can_restrict_in_group_live(target_cid, from.id).await {
+            return self
+                .send_html_message(
+                    msg.chat.id,
+                    None,
+                    lang.bot().cb_no_permission.to_owned(),
+                    true,
+                    None,
+                )
+                .await;
+        }
+
+        let raw_text = msg.text.as_deref().unwrap_or("").trim();
+        let mut added = 0usize;
+        let mut rejected = 0usize;
+        for token in raw_text.split(['\n', ',', '，', ';', '；']) {
+            let t = token.trim();
+            if t.is_empty() {
+                continue;
+            }
+            match self
+                .store
+                .add_custom_rule(target_cid, kind, t, "menu", from.id)
+                .await
+            {
+                Ok(_) => added += 1,
+                Err(_) => rejected += 1,
+            }
+        }
+
+        let rules = self.store.list_custom_rules(target_cid);
+        let (_, global_cnt) = self.store.count_effective_custom_rules(target_cid);
+        let title = self.store.chat_title(target_cid);
+        let (panel_html, kb) =
+            render_group_rules_panel(lang, target_cid, title.as_deref(), &rules, global_cnt, 0);
+        let banner = if lang == Lang::Zh {
+            if rejected == 0 {
+                format!("✅ 已成功写入 <b>{added}</b> 条规则。\n\n")
+            } else {
+                format!("✅ 已写入 <b>{added}</b> 条规则（跳过 {rejected} 条无效过短项）。\n\n")
+            }
+        } else if rejected == 0 {
+            format!("✅ Saved <b>{added}</b> rule(s).\n\n")
+        } else {
+            format!("✅ Saved <b>{added}</b> rule(s) ({rejected} invalid skipped).\n\n")
+        };
+
+        self.send_html_message(
+            msg.chat.id,
+            None,
+            format!("{banner}{panel_html}"),
+            true,
+            Some(kb),
+        )
+        .await
+    }
+
+    async fn handle_spam_command(
+        &self,
+        upd: &IncomingUpdate,
+        args: &str,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(msg) = upd.effective_message() else {
+            return Ok(());
+        };
+        if !matches!(msg.chat.r#type.as_str(), "group" | "supergroup") {
+            return Ok(());
+        }
+        let Some(ref from) = msg.from else {
+            return Ok(());
+        };
+        let chat_id = msg.chat.id;
+        if !self.can_restrict_in_group_live(chat_id, from.id).await {
+            return Ok(());
+        }
+
+        self.store.register_chat(chat_id, msg.chat.title.as_deref());
+        // Always delete the admin's `/spam` command message silently to keep chat clean.
+        let _ = self
+            .bot
+            .delete_message(&DeleteMessageParams::new(chat_id, msg.message_id))
+            .await;
+
+        let lang = self.resolve_lang(Some(chat_id), from.language_code.as_deref());
+        let Some(ref reply) = msg.reply_to_message else {
+            let hint = if lang == Lang::Zh {
+                "💡 请在群内直接 <b>Reply（回复）</b> 需要举报的广告消息发送 <code>/spam</code>（可附带自定义违禁词，如 <code>/spam 专车代收</code>）。"
+            } else {
+                "💡 Reply directly to an offending group message with <code>/spam</code> (optionally <code>/spam keyword</code>)."
+            };
+            let _ = self
+                .send_html_message(from.id, None, hint.to_owned(), true, None)
+                .await;
+            return Ok(());
+        };
+
+        let meta = self.resolve_chat_meta(chat_id).await;
+        let bot_me = self.bot_identity().await;
+        let bot_id = bot_me.map(|u| u.id);
+
+        // Safety lock: never ban linked channel, group admins, global owners, or self!
+        let (target_id, target_is_sc, target_label) = if let Some(ref sc) = reply.sender_chat
+            && sc.id != chat_id
+        {
+            if Some(sc.id) == meta.linked_chat_id {
+                return Ok(());
+            }
+            let t = escape_html(sc.title.as_deref().unwrap_or("channel"));
+            (sc.id, true, format!("Channel {t} (<code>{}</code>)", sc.id))
+        } else if let Some(ref rfrom) = reply.from {
+            if Some(rfrom.id) == bot_id
+                || meta.admins.contains(&rfrom.id)
+                || self.cfg.owner_ids.contains(&rfrom.id)
+                || self.is_operator_or_group_admin(chat_id, rfrom.id).await
+            {
+                return Ok(());
+            }
+            let mut full = rfrom.first_name.clone();
+            if let Some(ref last) = rfrom.last_name
+                && !last.is_empty()
+            {
+                full.push(' ');
+                full.push_str(last);
+            }
+            let full_esc = escape_html(full.trim());
+            let label = match rfrom.username.as_deref() {
+                Some(u) if !u.is_empty() => {
+                    format!(
+                        "{full_esc} (@{}, <code>{}</code>)",
+                        escape_html(u),
+                        rfrom.id
+                    )
+                }
+                _ => format!("{full_esc} (<code>{}</code>)", rfrom.id),
+            };
+            (rfrom.id, false, label)
+        } else {
+            return Ok(());
+        };
+
+        // 1) Delete offending message silently
+        let _ = self
+            .bot
+            .delete_message(&DeleteMessageParams::new(chat_id, reply.message_id))
+            .await;
+
+        // 2) Permanent ban (`revoke_messages = true`) overriding `delete` observation mode
+        let mut action_taken = String::from("deleted");
+        if target_is_sc {
+            if self
+                .bot
+                .ban_chat_sender_chat(&BanChatSenderChatParams::new(chat_id, target_id))
+                .await
+                .is_ok()
+            {
+                action_taken = String::from("deleted + banned_sender_chat");
+            }
+        } else {
+            self.store.reset_member(chat_id, target_id);
+            let ban_p = BanChatMemberParams::new(chat_id, target_id).revoke_messages(true);
+            if self.bot.ban_chat_member(&ban_p).await.is_ok() {
+                action_taken = String::from("deleted + banned (revoke_messages)");
+            }
+        }
+
+        self.store
+            .record_block(chat_id, msg.chat.title.as_deref(), RULE_MANUAL_SPAM);
+
+        // 3) Extract anti-poisoning candidates & push DM feedback card
+        let mut excluded_handles = meta.admin_usernames.clone();
+        if let Some(me_uname) = bot_me.and_then(|u| u.username.as_deref()) {
+            excluded_handles.insert(me_uname.to_ascii_lowercase());
+        }
+        let compiled = self.store.compiled_rules(chat_id);
+        let items = extract_spam_candidates(reply, args, &excluded_handles, &compiled);
+
+        let (batch_id, saved_cands) = match self
+            .store
+            .create_report_batch(chat_id, target_id, target_is_sc, from.id, items)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(error = %err, "persist /spam report batch failed");
+                return Ok(());
+            }
+        };
+
+        let recipient_id = self
+            .effective_audit_chat_id(chat_id)
+            .await
+            .unwrap_or(from.id);
+        let show_global =
+            self.cfg.owner_ids.contains(&from.id) || self.cfg.owner_ids.contains(&recipient_id);
+        let operator_label = from
+            .username
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("@{u}"))
+            .unwrap_or_else(|| from.first_name.clone());
+        let snapshot =
+            crate::detector::summarize_message_snapshot(reply, lang.bot().non_text_placeholder);
+
+        let (card_html, kb) = render_spam_report_card(
+            lang,
+            chat_id,
+            msg.chat.title.as_deref(),
+            &target_label,
+            &operator_label,
+            &action_taken,
+            &snapshot,
+            batch_id,
+            &saved_cands,
+            show_global,
+        );
+
+        if self
+            .send_html_message(
+                recipient_id,
+                None,
+                card_html.clone(),
+                true,
+                Some(kb.clone()),
+            )
+            .await
+            .is_err()
+            && recipient_id != from.id
+        {
+            let _ = self
+                .send_html_message(from.id, None, card_html, true, Some(kb))
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn handle_settings_callback(
+        &self,
+        upd: &IncomingUpdate,
+        cb: &CallbackQuery,
+    ) -> Result<(), tgbot_rs::Error> {
+        let Some(data) = cb.data.as_deref() else {
+            return Ok(());
+        };
+        let Some(action) = parse_vms_callback(data) else {
+            return Ok(());
+        };
+
+        let origin_msg = upd.effective_message();
+        let user_lang = cb.from.language_code.as_deref();
+        if let Some(msg) = origin_msg
+            && let Some(ref markup) = msg.reply_markup
+            && !markup_contains_callback(markup, data)
+        {
+            let lang = self.resolve_lang(None, user_lang);
+            self.answer_cb_alert(&cb.id, lang.bot().cb_payload_invalid)
+                .await;
+            return Ok(());
+        }
+
+        let viewer_chat_id = origin_msg.map(|m| m.chat.id).unwrap_or(cb.from.id);
+
+        match action {
+            VmsAction::ListGroups { page } => {
+                let lang = self.resolve_lang(None, user_lang);
+                let groups = self.list_manageable_groups(cb.from.id).await;
+                let (html, kb) = render_group_picker(lang, &groups, page);
+                self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id))
+                    .await;
+            }
+            VmsAction::OpenGroup { chat_id } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let (html, kb) = self
+                    .build_group_settings_view(chat_id, user_lang, viewer_chat_id)
+                    .await;
+                let is_audit_card = origin_msg
+                    .and_then(|m| m.reply_markup.as_ref())
+                    .is_some_and(|mk| {
+                        mk.inline_keyboard.iter().flatten().any(|b| {
+                            b.callback_data
+                                .as_deref()
+                                .is_some_and(|d| d.starts_with("vmb:"))
+                                || b.callback_data
+                                    .as_deref()
+                                    .is_some_and(|d| d.starts_with("vms:undo:"))
+                        })
+                    });
+                if is_audit_card {
+                    let _ = self
+                        .send_html_message(viewer_chat_id, None, html, true, Some(kb))
+                        .await;
+                } else {
+                    self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                        .await;
+                }
+                let _ = self
+                    .bot
+                    .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id))
+                    .await;
+            }
+            VmsAction::ApplyPreset { chat_id, preset } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                if let Err(err) = self
+                    .store
+                    .update_chat_policy(chat_id, |p| match preset {
+                        Some(pr) => p.apply_preset(pr),
+                        None => p.reset_moderation_overrides(),
+                    })
+                    .await
+                {
+                    warn!(error = %err, "apply preset failed");
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_flush_failed)
+                        .await;
+                    return Ok(());
+                }
+                let (html, kb) = self
+                    .build_group_settings_view(chat_id, user_lang, viewer_chat_id)
+                    .await;
+                self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(
+                        &AnswerCallbackQueryParams::new(&cb.id).text(lang.bot().cb_applied_toast),
+                    )
+                    .await;
+            }
+            VmsAction::CycleField { chat_id, field } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                if let Err(err) = self
+                    .store
+                    .update_chat_policy(chat_id, |p| field.apply(p))
+                    .await
+                {
+                    warn!(error = %err, "cycle policy field failed");
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_flush_failed)
+                        .await;
+                    return Ok(());
+                }
+                let (html, kb) = self
+                    .build_group_settings_view(chat_id, user_lang, viewer_chat_id)
+                    .await;
+                self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(
+                        &AnswerCallbackQueryParams::new(&cb.id).text(lang.bot().cb_applied_toast),
+                    )
+                    .await;
+            }
+            VmsAction::ToggleField { chat_id, field } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let cfg_snap = self.cfg.clone();
+                if let Err(err) = self
+                    .store
+                    .update_chat_policy(chat_id, |p| field.apply(p, &cfg_snap, viewer_chat_id))
+                    .await
+                {
+                    warn!(error = %err, "toggle policy field failed");
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_flush_failed)
+                        .await;
+                    return Ok(());
+                }
+                let (html, kb) = self
+                    .build_group_settings_view(chat_id, user_lang, viewer_chat_id)
+                    .await;
+                self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(
+                        &AnswerCallbackQueryParams::new(&cb.id).text(lang.bot().cb_applied_toast),
+                    )
+                    .await;
+            }
+            VmsAction::OpenRules { chat_id, page } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let rules = self.store.list_custom_rules(chat_id);
+                let (_, global_cnt) = self.store.count_effective_custom_rules(chat_id);
+                let title = self.store.chat_title(chat_id);
+                let (html, kb) = render_group_rules_panel(
+                    lang,
+                    chat_id,
+                    title.as_deref(),
+                    &rules,
+                    global_cnt,
+                    page,
+                );
+                self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id))
+                    .await;
+            }
+            VmsAction::RemoveRule { chat_id, rule_id } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let _ = self.store.remove_custom_rule(chat_id, rule_id).await;
+                let rules = self.store.list_custom_rules(chat_id);
+                let (_, global_cnt) = self.store.count_effective_custom_rules(chat_id);
+                let title = self.store.chat_title(chat_id);
+                let (html, kb) = render_group_rules_panel(
+                    lang,
+                    chat_id,
+                    title.as_deref(),
+                    &rules,
+                    global_cnt,
+                    0,
+                );
+                self.edit_or_send_panel(origin_msg, viewer_chat_id, html, kb)
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(
+                        &AnswerCallbackQueryParams::new(&cb.id).text(lang.bot().cb_applied_toast),
+                    )
+                    .await;
+            }
+            VmsAction::PromptAddRule { chat_id, kind } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let title = self.store.chat_title(chat_id);
+                let (html, fr) = render_force_reply_prompt(lang, chat_id, title.as_deref(), kind);
+                let _ = self
+                    .send_html_with_reply_markup(
+                        viewer_chat_id,
+                        None,
+                        html,
+                        true,
+                        Some(ReplyMarkup::ForceReply(fr)),
+                    )
+                    .await;
+                let _ = self
+                    .bot
+                    .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id))
+                    .await;
+            }
+            VmsAction::ApplyCandidate {
+                chat_id,
+                candidate_id,
+            } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let Ok(cands) = self
+                    .store
+                    .apply_report_candidate(chat_id, candidate_id, cb.from.id)
+                    .await
+                else {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_flush_failed)
+                        .await;
+                    return Ok(());
+                };
+                if let Some(first) = cands.first()
+                    && let Some(msg) = origin_msg
+                {
+                    let show_global = self.cfg.owner_ids.contains(&cb.from.id);
+                    let kb = render_spam_report_buttons(
+                        lang,
+                        chat_id,
+                        first.batch_id,
+                        &cands,
+                        show_global,
+                    );
+                    let _: Result<serde_json::Value, _> = self
+                        .bot
+                        .call(
+                            "editMessageReplyMarkup",
+                            &serde_json::json!({
+                                "chat_id": msg.chat.id,
+                                "message_id": msg.message_id,
+                                "reply_markup": kb
+                            }),
+                        )
+                        .await;
+                }
+                let toast = if lang == Lang::Zh {
+                    "✅ 已加入本群黑名单并实时生效"
+                } else {
+                    "✅ Added to group blacklist"
+                };
+                let _ = self
+                    .bot
+                    .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id).text(toast))
+                    .await;
+            }
+            VmsAction::PromoteGlobal { chat_id, batch_id } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                if !self.cfg.owner_ids.contains(&cb.from.id) {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_no_permission)
+                        .await;
+                    return Ok(());
+                }
+                let Ok(cands) = self
+                    .store
+                    .promote_batch_to_global(chat_id, batch_id, cb.from.id)
+                    .await
+                else {
+                    self.answer_cb_alert(&cb.id, lang.bot().cb_flush_failed)
+                        .await;
+                    return Ok(());
+                };
+                if let Some(msg) = origin_msg {
+                    let kb = render_spam_report_buttons(lang, chat_id, batch_id, &cands, true);
+                    let _: Result<serde_json::Value, _> = self
+                        .bot
+                        .call(
+                            "editMessageReplyMarkup",
+                            &serde_json::json!({
+                                "chat_id": msg.chat.id,
+                                "message_id": msg.message_id,
+                                "reply_markup": kb
+                            }),
+                        )
+                        .await;
+                }
+                let toast = if lang == Lang::Zh {
+                    "🌐 已同步至全局跨群联防黑库"
+                } else {
+                    "🌐 Synced to global cross-group blacklist"
+                };
+                let _ = self
+                    .bot
+                    .answer_callback_query(&AnswerCallbackQueryParams::new(&cb.id).text(toast))
+                    .await;
+            }
+            VmsAction::UndoSpamBatch { chat_id, batch_id } => {
+                let lang = self.resolve_lang(Some(chat_id), user_lang);
+                let b = lang.bot();
+                if !self.can_restrict_in_group_live(chat_id, cb.from.id).await {
+                    self.answer_cb_alert(&cb.id, b.cb_no_permission).await;
+                    return Ok(());
+                }
+
+                let Ok(Some((target_id, is_sc))) = self
+                    .store
+                    .lookup_report_batch_target(chat_id, batch_id)
+                    .await
+                else {
+                    self.answer_cb_alert(&cb.id, b.cb_payload_invalid).await;
+                    return Ok(());
+                };
+
+                if is_sc {
+                    let params = UnbanChatSenderChatParams::new(chat_id, target_id);
+                    if self.bot.unban_chat_sender_chat(&params).await.is_err() {
+                        self.answer_cb_alert(&cb.id, b.cb_unbanchat_failed).await;
+                        return Ok(());
+                    }
+                    let _ = self.store.allow_sender_chat(chat_id, target_id).await;
+                } else {
+                    let params =
+                        UnbanChatMemberParams::new(chat_id, target_id).only_if_banned(true);
+                    if self.bot.unban_chat_member(&params).await.is_err() {
+                        self.answer_cb_alert(&cb.id, b.cb_unban_failed).await;
+                        return Ok(());
+                    }
+                    let _ = self.store.set_whitelisted(chat_id, target_id, true).await;
+                }
+
+                let removed_cnt = self
+                    .store
+                    .rollback_report_batch(chat_id, batch_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|o| o.removed_rules)
+                    .unwrap_or(0);
+                self.store.record_unban(chat_id);
+
+                if let Some(msg) = origin_msg {
+                    let base_text = escape_html(msg.text.as_deref().unwrap_or(""));
+                    let suffix = if lang == Lang::Zh {
+                        format!(
+                            "\n\n↩️ <b>已撤销封禁并加入白名单</b>（同时回滚 {removed_cnt} 条关联黑名单规则）"
+                        )
+                    } else {
+                        format!(
+                            "\n\n↩️ <b>Unbanned & whitelisted</b> (rolled back {removed_cnt} rule(s))"
+                        )
+                    };
+                    let edit_params = EditMessageTextParams::new()
+                        .chat_id(msg.chat.id)
+                        .message_id(msg.message_id)
+                        .text(format!("{base_text}{suffix}"))
+                        .parse_mode("HTML")
+                        .link_preview_options(LinkPreviewOptions {
+                            is_disabled: Some(true),
+                            ..Default::default()
+                        })
+                        .reply_markup(InlineKeyboardMarkup {
+                            inline_keyboard: Vec::new(),
+                            force_reply: None,
+                        });
+                    let _: Result<Box<serde_json::Value>, _> =
+                        call_stack_safe(&self.bot, "editMessageText", &edit_params).await;
+                }
+
+                let _ = self
+                    .bot
+                    .answer_callback_query(
+                        &AnswerCallbackQueryParams::new(&cb.id).text(b.cb_applied_toast),
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn edit_or_send_panel(
+        &self,
+        origin_msg: Option<&Message>,
+        fallback_chat_id: i64,
+        html: String,
+        kb: InlineKeyboardMarkup,
+    ) {
+        if let Some(msg) = origin_msg {
+            let edit_params = EditMessageTextParams::new()
+                .chat_id(msg.chat.id)
+                .message_id(msg.message_id)
+                .text(html.clone())
+                .parse_mode("HTML")
+                .link_preview_options(LinkPreviewOptions {
+                    is_disabled: Some(true),
+                    ..Default::default()
+                })
+                .reply_markup(kb.clone());
+            let res: Result<Box<serde_json::Value>, _> =
+                call_stack_safe(&self.bot, "editMessageText", &edit_params).await;
+            if res.is_ok() {
+                return;
+            }
+        }
+        let _ = self
+            .send_html_message(fallback_chat_id, None, html, true, Some(kb))
+            .await;
+    }
+
     async fn answer_cb_alert(&self, callback_id: &str, message: &str) {
         let _ = self
             .bot
@@ -1477,6 +2465,12 @@ impl GuardService {
             for member in admins {
                 if member.is_admin_or_owner() {
                     meta.admins.insert(member.user.id);
+                    if let Some(ref uname) = member.user.username
+                        && !uname.trim().is_empty()
+                    {
+                        meta.admin_usernames
+                            .insert(uname.trim().to_ascii_lowercase());
+                    }
                 }
             }
         }
@@ -1637,6 +2631,12 @@ fn unmuted_permissions() -> ChatPermissions {
         can_react_to_messages: Some(true),
         ..Default::default()
     }
+}
+
+fn is_join_or_leave_service_message(msg: &Message) -> bool {
+    is_pure_service_event(msg)
+        && (msg.new_chat_members.as_ref().is_some_and(|v| !v.is_empty())
+            || msg.left_chat_member.is_some())
 }
 
 fn is_pure_service_event(msg: &Message) -> bool {
@@ -2724,5 +3724,562 @@ mod tests {
                 .unwrap()
                 .contains("strike_muted(3/3, 7d)")
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_v0_2_settings_presets_forcereply_custom_rules_and_per_group_strike_override() {
+        let group_id: i64 = -1009966;
+        let owner_id: i64 = 1000;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+        srv.on_method("getChatMember", move |body| {
+            let uid = body["user_id"].as_i64().unwrap_or(0);
+            if uid == owner_id {
+                serde_json::json!({
+                    "status": "creator",
+                    "user": { "id": owner_id, "is_bot": false, "first_name": "Owner" }
+                })
+            } else {
+                serde_json::json!({
+                    "status": "member",
+                    "user": { "id": uid, "is_bot": false, "first_name": "Member" }
+                })
+            }
+        });
+
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Delete,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) Admin runs `/start cfg_-1009966` deep-link in private chat -> opens group settings panel
+        let dl_start = decode_update_value(serde_json::json!({
+            "update_id": 6001,
+            "message": {
+                "message_id": 10,
+                "date": 1765002001,
+                "chat": { "id": owner_id, "type": "private" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "text": format!("/start cfg_{group_id}")
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(dl_start).await.unwrap();
+        let sent_panel = &srv.calls_for("sendMessage")[0];
+        assert!(
+            sent_panel["text"]
+                .as_str()
+                .unwrap()
+                .contains("群组独立策略")
+        );
+
+        // 2) Admin taps `[⚡ 严格交易]` preset (`vms:pre:-1009966:strict` -> 2 strikes = 7d mute!)
+        let preset_cb = format!("vms:pre:{group_id}:strict");
+        let apply_strict = decode_update_value(serde_json::json!({
+            "update_id": 6002,
+            "callback_query": {
+                "id": "cb_strict",
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "chat_instance": "inst",
+                "data": preset_cb,
+                "message": {
+                    "message_id": 700,
+                    "date": 1765002002,
+                    "chat": { "id": owner_id, "type": "private" },
+                    "text": "panel",
+                    "reply_markup": sent_panel["reply_markup"].clone()
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(apply_strict).await.unwrap();
+        let pol = store.chat_policy(group_id);
+        assert_eq!(pol.strike_mute_threshold, Some(2));
+        assert_eq!(pol.media_unlock_messages, Some(3));
+        assert_eq!(pol.trust_threshold, Some(6));
+
+        // 3) Admin submits `#vmcfg:-1009966:dom` ForceReply adding `bestcheapvps.org` & `#vmcfg:-1009966:kw` adding `专车接码`
+        let add_dom = decode_update_value(serde_json::json!({
+            "update_id": 6003,
+            "message": {
+                "message_id": 12,
+                "date": 1765002003,
+                "chat": { "id": owner_id, "type": "private" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "text": "bestcheapvps.org, kktt.net",
+                "reply_to_message": {
+                    "message_id": 11,
+                    "date": 1765002002,
+                    "chat": { "id": owner_id, "type": "private" },
+                    "text": format!("📝 添加本群白名单放行域名 [#vmcfg:{group_id}:dom]")
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(add_dom).await.unwrap();
+
+        let add_kw = decode_update_value(serde_json::json!({
+            "update_id": 6004,
+            "message": {
+                "message_id": 14,
+                "date": 1765002004,
+                "chat": { "id": owner_id, "type": "private" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "text": "专车接码",
+                "reply_to_message": {
+                    "message_id": 13,
+                    "date": 1765002003,
+                    "chat": { "id": owner_id, "type": "private" },
+                    "text": format!("📝 添加本群自定义违禁词 [#vmcfg:{group_id}:kw]")
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(add_kw).await.unwrap();
+
+        // 4) Newcomer posting `text_link` to `ip.bestcheapvps.org` passes cleanly!
+        let clean_link = decode_update_value(serde_json::json!({
+            "update_id": 6005,
+            "message": {
+                "message_id": 801,
+                "date": 1765002005,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 445566, "is_bot": false, "first_name": "RealBuyer" },
+                "text": "点击看路由测试",
+                "entities": [{ "type": "text_link", "offset": 0, "length": 7, "url": "https://ip.bestcheapvps.org/ping" }]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(clean_link).await.unwrap();
+        assert!(srv.calls_for("deleteMessage").is_empty());
+
+        // 5) Spammer hits custom keyword `"专·车·接·码"` TWICE -> muted on 2nd strike per `strict` preset!
+        for seq in 1..=2i64 {
+            let hit = decode_update_value(serde_json::json!({
+                "update_id": 6010 + seq,
+                "message": {
+                    "message_id": 810 + seq,
+                    "date": 1765002010 + seq,
+                    "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                    "from": { "id": 998811, "is_bot": false, "first_name": "Mule" },
+                    "text": "长期收 专·车·接·码 合作"
+                }
+            }))
+            .await
+            .unwrap();
+            svc.handle_update(hit).await.unwrap();
+        }
+        assert_eq!(srv.calls_for("deleteMessage").len(), 2);
+        assert_eq!(srv.calls_for("restrictChatMember").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn e2e_v0_2_spam_command_safety_lock_feature_extraction_global_sync_and_undo_rollback() {
+        let group_a: i64 = -1009977;
+        let group_b: i64 = -1009988;
+        let owner_id: i64 = 1000;
+        let co_admin_id: i64 = 1002;
+        let spammer_id: i64 = 554433;
+
+        let (srv, bot) = setup_test_bot(group_a, Some(-1007777)).await;
+        srv.on_method("editMessageReplyMarkup", |_| serde_json::json!(true));
+        srv.on_method("unbanChatMember", |_| serde_json::json!(true));
+        srv.on_method("getChatAdministrators", move |_| {
+            serde_json::json!([
+                {
+                    "status": "creator",
+                    "user": { "id": owner_id, "is_bot": false, "first_name": "Owner", "username": "vps_owner" },
+                    "is_anonymous": false
+                },
+                {
+                    "status": "administrator",
+                    "user": { "id": co_admin_id, "is_bot": false, "first_name": "Mod", "username": "vps_mod" },
+                    "is_anonymous": false,
+                    "can_restrict_members": true,
+                    "can_delete_messages": true
+                }
+            ])
+        });
+        srv.on_method("getChatMember", move |body| {
+            let uid = body["user_id"].as_i64().unwrap_or(0);
+            if uid == owner_id || uid == co_admin_id {
+                serde_json::json!({
+                    "status": "administrator",
+                    "user": { "id": uid, "is_bot": false, "first_name": "Admin" },
+                    "can_restrict_members": true,
+                    "can_delete_messages": true
+                })
+            } else {
+                serde_json::json!({
+                    "status": "member",
+                    "user": { "id": uid, "is_bot": false, "first_name": "User" }
+                })
+            }
+        });
+
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Delete,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            ..Config::default()
+        };
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) Safety Lock: Admin accidentally replies `/spam` to fellow co-admin -> NEVER bans co-admin!
+        let friendly_fire = decode_update_value(serde_json::json!({
+            "update_id": 7001,
+            "message": {
+                "message_id": 901,
+                "date": 1765003001,
+                "chat": { "id": group_a, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner" },
+                "text": "/spam",
+                "reply_to_message": {
+                    "message_id": 900,
+                    "date": 1765003000,
+                    "chat": { "id": group_a, "type": "supergroup", "title": "VPSMarket" },
+                    "from": { "id": co_admin_id, "is_bot": false, "first_name": "Mod" },
+                    "text": "群规公告"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(friendly_fire).await.unwrap();
+        assert!(srv.calls_for("banChatMember").is_empty());
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1); // only `/spam` command itself removed
+
+        // 2) Admin replies `/spam 暗语代收` to a sleeper spammer message mentioning `@BossSyndicate` + `@vps_mod`
+        let real_spam_report = decode_update_value(serde_json::json!({
+            "update_id": 7002,
+            "message": {
+                "message_id": 905,
+                "date": 1765003005,
+                "chat": { "id": group_a, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "username": "vps_owner" },
+                "text": "/spam 暗语代收",
+                "reply_to_message": {
+                    "message_id": 904,
+                    "date": 1765003004,
+                    "chat": { "id": group_a, "type": "supergroup", "title": "VPSMarket" },
+                    "from": { "id": spammer_id, "is_bot": false, "first_name": "Sleeper" },
+                    "caption": "稳妥合作找 @BossSyndicate @vps_mod",
+                    "sticker": {
+                        "file_id": "s1",
+                        "file_unique_id": "us1",
+                        "type": "regular",
+                        "width": 512,
+                        "height": 512,
+                        "is_animated": false,
+                        "is_video": false,
+                        "set_name": "MulePack99_by_bot"
+                    }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(real_spam_report).await.unwrap();
+
+        // Both `/spam` (905) and spam post (904) deleted, and spammer immediately banned with `revoke_messages: true`!
+        assert_eq!(srv.calls_for("deleteMessage").len(), 3);
+        let bans = srv.calls_for("banChatMember");
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0]["user_id"], serde_json::json!(spammer_id));
+        assert_eq!(bans[0]["revoke_messages"], serde_json::json!(true));
+
+        // Inline keyword `"暗语代收"` auto-applied immediately, while `@vps_mod` admin handle was excluded!
+        let compiled_a = store.compiled_rules(group_a);
+        assert!(compiled_a.block_keywords.contains(&"暗语代收".to_owned()));
+        assert!(!compiled_a.block_handles.contains("vps_mod"));
+
+        let dm_cards = srv.calls_for("sendMessage");
+        assert_eq!(dm_cards.len(), 1);
+        let card_markup = dm_cards[0]["reply_markup"].clone();
+        let buttons_json = card_markup.to_string();
+        assert!(buttons_json.contains("MulePack99_by_bot"));
+        assert!(buttons_json.contains("@bosssyndicate"));
+        assert!(!buttons_json.contains("vps_mod"));
+
+        // 3) Owner taps `[🌐 同步封杀至全局跨群黑库]` (`vms:gadd:-1009977:1`) -> Group B now blocks `@BossSyndicate` at L0!
+        let gadd_cb = format!("vms:gadd:{group_a}:1");
+        let click_gadd = decode_update_value(serde_json::json!({
+            "update_id": 7003,
+            "callback_query": {
+                "id": "cb_gadd",
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "chat_instance": "inst",
+                "data": gadd_cb,
+                "message": {
+                    "message_id": 700,
+                    "date": 1765003006,
+                    "chat": { "id": owner_id, "type": "private" },
+                    "text": "spam card",
+                    "reply_markup": card_markup.clone()
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(click_gadd).await.unwrap();
+        assert!(
+            store
+                .compiled_rules(group_b)
+                .block_handles
+                .contains("bosssyndicate")
+        );
+        assert!(
+            store
+                .compiled_rules(group_b)
+                .block_sticker_sets
+                .contains("mulepack99_by_bot")
+        );
+
+        // 4) Owner taps `[↩️ 误操作解封并回滚]` (`vms:undo:-1009977:1`) -> unbans + whitelists user & removes all batch rules!
+        let undo_cb = format!("vms:undo:{group_a}:1");
+        let click_undo = decode_update_value(serde_json::json!({
+            "update_id": 7004,
+            "callback_query": {
+                "id": "cb_undo",
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "chat_instance": "inst",
+                "data": undo_cb,
+                "message": {
+                    "message_id": 700,
+                    "date": 1765003007,
+                    "chat": { "id": owner_id, "type": "private" },
+                    "text": "spam card",
+                    "reply_markup": card_markup
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(click_undo).await.unwrap();
+
+        assert_eq!(srv.calls_for("unbanChatMember").len(), 1);
+        assert!(store.lookup_member(group_a, spammer_id).1);
+        assert!(store.compiled_rules(group_a).is_empty());
+        assert!(store.compiled_rules(group_b).is_empty());
+    }
+
+    #[tokio::test]
+    async fn e2e_v0_2_1_cleans_join_and_leave_banners_preserves_pins_deduplicates_spam_join_and_toggles_per_group()
+     {
+        let group_id: i64 = -1009991;
+        let owner_id: i64 = 1000;
+        let (srv, bot) = setup_test_bot(group_id, None).await;
+        srv.on_method("unbanChatMember", |_| serde_json::json!(true));
+        srv.on_method("getChatMember", move |body| {
+            let uid = body["user_id"].as_i64().unwrap_or(0);
+            if uid == owner_id {
+                serde_json::json!({
+                    "status": "creator",
+                    "user": { "id": owner_id, "is_bot": false, "first_name": "Owner" }
+                })
+            } else {
+                serde_json::json!({
+                    "status": "member",
+                    "user": { "id": uid, "is_bot": false, "first_name": "Member" }
+                })
+            }
+        });
+
+        let mut cfg = Config {
+            bot_token: "123:TEST".to_owned(),
+            api_url: Some(srv.base_url().to_owned()),
+            audit_chat_id: owner_id,
+            punish_action: PunishAction::Delete,
+            public_mode: true,
+            default_lang: Lang::Zh,
+            cas_enabled: false,
+            bio_check_enabled: false,
+            join_check_enabled: true,
+            ..Config::default()
+        };
+        assert!(cfg.clean_service_messages);
+        cfg.validate().unwrap();
+
+        let store = Arc::new(Store::open(None, 5).unwrap());
+        let svc = GuardService::new(cfg, bot, store.clone(), None);
+
+        // 1) Clean newcomer joins -> join banner deleted silently (zero block stats, zero DM audit)
+        let normal_join = decode_update_value(serde_json::json!({
+            "update_id": 8001,
+            "message": {
+                "message_id": 1001,
+                "date": 1765004001,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 200101, "is_bot": false, "first_name": "Alice" },
+                "new_chat_members": [
+                    { "id": 200101, "is_bot": false, "first_name": "Alice" }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(normal_join).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 1);
+        assert_eq!(
+            srv.calls_for("deleteMessage")[0]["message_id"],
+            serde_json::json!(1001)
+        );
+        assert_eq!(store.snapshot_stats(Some(group_id)).0.total, 0);
+        assert!(srv.calls_for("sendMessage").is_empty());
+
+        // 2) Member leaves (`left_chat_member`) -> leave banner deleted silently (zero block stats)
+        let member_left = decode_update_value(serde_json::json!({
+            "update_id": 8002,
+            "message": {
+                "message_id": 1002,
+                "date": 1765004002,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 200101, "is_bot": false, "first_name": "Alice" },
+                "left_chat_member": { "id": 200101, "is_bot": false, "first_name": "Alice" }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(member_left).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 2);
+        assert_eq!(
+            srv.calls_for("deleteMessage")[1]["message_id"],
+            serde_json::json!(1002)
+        );
+        assert_eq!(store.snapshot_stats(Some(group_id)).0.total, 0);
+
+        // 3) Bot itself is removed (`left_chat_member.id == 999000`) -> NEVER calls deleteMessage
+        let bot_self_left = decode_update_value(serde_json::json!({
+            "update_id": 8003,
+            "message": {
+                "message_id": 1003,
+                "date": 1765004003,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner" },
+                "left_chat_member": { "id": 999000, "is_bot": true, "first_name": "vmbot-rs" }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(bot_self_left).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 2);
+
+        // 4) Admin pins an announcement (`pinned_message`) -> preserved (NOT deleted)
+        let pin_notice = decode_update_value(serde_json::json!({
+            "update_id": 8004,
+            "message": {
+                "message_id": 1004,
+                "date": 1765004004,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner" },
+                "pinned_message": {
+                    "message_id": 999,
+                    "date": 1765003999,
+                    "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                    "text": "Official group rules"
+                }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(pin_notice).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 2);
+
+        // 5) Billboard spammer joins directly via `new_chat_members` -> kicked + audited, AND banner deleted ONCE (not twice!)
+        let spam_join = decode_update_value(serde_json::json!({
+            "update_id": 8005,
+            "message": {
+                "message_id": 1005,
+                "date": 1765004005,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 300303, "is_bot": false, "first_name": "赚麻了🔥日入1万" },
+                "new_chat_members": [
+                    { "id": 300303, "is_bot": false, "first_name": "赚麻了🔥日入1万" }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(spam_join).await.unwrap();
+        assert_eq!(srv.calls_for("banChatMember").len(), 1);
+        assert_eq!(srv.calls_for("deleteMessage").len(), 3);
+        assert_eq!(
+            srv.calls_for("deleteMessage")[2]["message_id"],
+            serde_json::json!(1005)
+        );
+        assert_eq!(store.snapshot_stats(Some(group_id)).0.total, 1);
+
+        // 6) Admin toggles off join/leave cleanup for this group via `/settings` (`vms:tog:<cid>:svc`)
+        let toggle_off = decode_update_value(serde_json::json!({
+            "update_id": 8006,
+            "callback_query": {
+                "id": "cb_svc_off",
+                "from": { "id": owner_id, "is_bot": false, "first_name": "Owner", "language_code": "zh" },
+                "chat_instance": "inst",
+                "data": format!("vms:tog:{group_id}:svc")
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(toggle_off).await.unwrap();
+        assert_eq!(
+            store.chat_policy(group_id).clean_service_msg_enabled,
+            Some(false)
+        );
+
+        // Clean joiner & leave message are now preserved in this group!
+        let normal_join_2 = decode_update_value(serde_json::json!({
+            "update_id": 8007,
+            "message": {
+                "message_id": 1007,
+                "date": 1765004007,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 200202, "is_bot": false, "first_name": "Bob" },
+                "new_chat_members": [
+                    { "id": 200202, "is_bot": false, "first_name": "Bob" }
+                ]
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(normal_join_2).await.unwrap();
+
+        let member_left_2 = decode_update_value(serde_json::json!({
+            "update_id": 8008,
+            "message": {
+                "message_id": 1008,
+                "date": 1765004008,
+                "chat": { "id": group_id, "type": "supergroup", "title": "VPSMarket" },
+                "from": { "id": 200202, "is_bot": false, "first_name": "Bob" },
+                "left_chat_member": { "id": 200202, "is_bot": false, "first_name": "Bob" }
+            }
+        }))
+        .await
+        .unwrap();
+        svc.handle_update(member_left_2).await.unwrap();
+        assert_eq!(srv.calls_for("deleteMessage").len(), 3);
     }
 }

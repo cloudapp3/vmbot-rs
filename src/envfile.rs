@@ -43,6 +43,7 @@ pub struct EnvDraft {
     pub cas_enabled: bool,
     pub bio_check_enabled: bool,
     pub join_check_enabled: bool,
+    pub clean_service_messages: bool,
     pub sticker_check_enabled: bool,
     pub media_unlock_messages: usize,
     pub block_personal_channel_on_first_msg: bool,
@@ -74,6 +75,7 @@ impl Default for EnvDraft {
             cas_enabled: true,
             bio_check_enabled: true,
             join_check_enabled: true,
+            clean_service_messages: true,
             sticker_check_enabled: true,
             media_unlock_messages: 2,
             block_personal_channel_on_first_msg: true,
@@ -155,6 +157,9 @@ impl EnvDraft {
         }
         if let Some(v) = map.get("JOIN_CHECK_ENABLED") {
             d.join_check_enabled = parse_loose_bool(v, true);
+        }
+        if let Some(v) = map.get("CLEAN_SERVICE_MESSAGES") {
+            d.clean_service_messages = parse_loose_bool(v, true);
         }
         if let Some(v) = map.get("STICKER_CHECK_ENABLED") {
             d.sticker_check_enabled = parse_loose_bool(v, true);
@@ -243,6 +248,7 @@ STRIKE_MUTE_DURATION={strike_mute_duration}
 CAS_ENABLED={cas_enabled}
 BIO_CHECK_ENABLED={bio_check_enabled}
 JOIN_CHECK_ENABLED={join_check_enabled}
+CLEAN_SERVICE_MESSAGES={clean_service_messages}
 STICKER_CHECK_ENABLED={sticker_check_enabled}
 MEDIA_UNLOCK_MESSAGES={media_unlock_messages}
 BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG={block_personal}
@@ -274,6 +280,7 @@ QUEUE_SIZE={queue_size}
             cas_enabled = self.cas_enabled,
             bio_check_enabled = self.bio_check_enabled,
             join_check_enabled = self.join_check_enabled,
+            clean_service_messages = self.clean_service_messages,
             sticker_check_enabled = self.sticker_check_enabled,
             media_unlock_messages = self.media_unlock_messages,
             block_personal = self.block_personal_channel_on_first_msg,

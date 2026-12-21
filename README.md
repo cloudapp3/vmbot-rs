@@ -47,6 +47,8 @@ sudo vmbot-rs tui
 - `vmbot-rs run` — Run the bot daemon directly in foreground (used by `systemd` and Docker).
 
 ### Telegram Admin Commands
+- `/settings` — Open the interactive per-group policy & custom rules console in private chat (1-click **Strict Trade / Tech Group / Chill Chat** presets, **auto-delete join/leave service notices toggle**, per-group trust/media/strike thresholds, and custom blocked keywords, allowed domains, blacklisted sticker packs & `@handles`).
+- `/spam [keyword]` — Reply to an offending message in group with `/spam` to silently delete both messages, permanently ban (`revoke_messages`), and receive a 1-click DM feature-extraction card (with 1-tap global cross-group sync & undo rollback).
 - `/status` — Show active trust threshold, punishment mode, detector switches, and language.
 - `/stats` — Show cumulative silent interceptions, per-rule breakdown, and promoted member count.
 - `/trust` — Reply to a member in group with `/trust` (or `/trust <group_id> <user_id>` in DM) to whitelist immediately.

@@ -44,6 +44,7 @@ OPTIONS:
       --cas-url <URL>                  CAS API base URL (env: CAS_BASE_URL, default: https://api.cas.chat)
       --bio-check <true|false>         Enable newcomer GetChat Bio & PersonalChat inspection (env: BIO_CHECK_ENABLED, default: true)
       --join-check <true|false>        Enable silent join-time Display Name/CAS/Bio inspection (env: JOIN_CHECK_ENABLED, default: true)
+      --clean-service-msg <BOOL>       Auto-delete group join/leave service banners (env: CLEAN_SERVICE_MESSAGES, default: true)
       --sticker-check <true|false>     Inspect newcomer StickerSet titles via getStickerSet (env: STICKER_CHECK_ENABLED, default: true)
       --media-unlock <N>               Clean texts required before unlocking photos/stickers/videos (env: MEDIA_UNLOCK_MESSAGES, default: 2)
       --block-personal-channel <BOOL>  Flag first-time speakers mounting promo PersonalChat (env: BLOCK_PERSONAL_CHANNEL_ON_FIRST_MSG, default: true)
@@ -154,6 +155,7 @@ pub struct Config {
     pub cas_base_url: String,
     pub bio_check_enabled: bool,
     pub join_check_enabled: bool,
+    pub clean_service_messages: bool,
     pub sticker_check_enabled: bool,
     pub media_unlock_messages: usize,
     pub block_personal_channel_on_first_msg: bool,
@@ -188,6 +190,7 @@ impl Default for Config {
             cas_base_url: "https://api.cas.chat".to_owned(),
             bio_check_enabled: true,
             join_check_enabled: true,
+            clean_service_messages: true,
             sticker_check_enabled: true,
             media_unlock_messages: 2,
             block_personal_channel_on_first_msg: true,
@@ -468,6 +471,9 @@ impl Config {
         if let Some(v) = non_empty(getenv("JOIN_CHECK_ENABLED")) {
             cfg.join_check_enabled = parse_bool(&v, "JOIN_CHECK_ENABLED")?;
         }
+        if let Some(v) = non_empty(getenv("CLEAN_SERVICE_MESSAGES")) {
+            cfg.clean_service_messages = parse_bool(&v, "CLEAN_SERVICE_MESSAGES")?;
+        }
         if let Some(v) = non_empty(getenv("STICKER_CHECK_ENABLED")) {
             cfg.sticker_check_enabled = parse_bool(&v, "STICKER_CHECK_ENABLED")?;
         }
@@ -614,6 +620,13 @@ impl Config {
                 "-join-check" | "--join-check" => {
                     let v = next_val(&flag)?;
                     cfg.join_check_enabled = parse_bool(&v, &flag)?;
+                }
+                "-clean-service-msg"
+                | "--clean-service-msg"
+                | "-clean-service-messages"
+                | "--clean-service-messages" => {
+                    let v = next_val(&flag)?;
+                    cfg.clean_service_messages = parse_bool(&v, &flag)?;
                 }
                 "-sticker-check" | "--sticker-check" => {
                     let v = next_val(&flag)?;
@@ -906,6 +919,38 @@ mod tests {
         assert_eq!(cfg.punish_action, PunishAction::Mute);
         assert_eq!(cfg.mute_duration, Duration::from_secs(5400));
         assert!(cfg.public_mode);
+    }
+
+    #[test]
+    fn clean_service_messages_defaults_true_and_parses_env_or_cli_override() {
+        let default_env = HashMap::from([("BOT_TOKEN", "123:ABC")]);
+        let LoadOutcome::Run(default_cfg) = Config::load(Vec::<String>::new(), |k| {
+            default_env.get(k).map(|v| (*v).to_owned())
+        })
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(default_cfg.clean_service_messages);
+
+        let disabled_env = HashMap::from([
+            ("BOT_TOKEN", "123:ABC"),
+            ("CLEAN_SERVICE_MESSAGES", "false"),
+        ]);
+        let LoadOutcome::Run(env_cfg) = Config::load(Vec::<String>::new(), |k| {
+            disabled_env.get(k).map(|v| (*v).to_owned())
+        })
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(!env_cfg.clean_service_messages);
+
+        let LoadOutcome::Run(cli_cfg) = Config::load(["--clean-service-msg=true"], |k| {
+            disabled_env.get(k).map(|v| (*v).to_owned())
+        })
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(cli_cfg.clean_service_messages);
     }
 
     #[test]

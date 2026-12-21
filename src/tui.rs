@@ -211,7 +211,7 @@ impl DashboardApp {
                 };
                 self.set_toast(&format!("[{title}] mode -> {label}"), false);
             }
-            Err(e) => self.set_toast(&format!("state.json write error: {e}"), true),
+            Err(e) => self.set_toast(&format!("state db write error: {e}"), true),
         }
     }
 

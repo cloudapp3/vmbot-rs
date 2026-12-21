@@ -129,7 +129,12 @@ async fn run_cli_status(env_file: Option<PathBuf>, cfg: Option<Config>) -> ExitC
     let webhook_addr = cfg.as_ref().and_then(|c| c.webhook_addr.as_deref());
 
     let svc = query_service_state(SYSTEMD_UNIT_NAME, webhook_addr).await;
-    let snap = Store::open(Some(state_file.clone()), threshold)
+    let opened_store = Store::open(Some(state_file.clone()), threshold).ok();
+    let effective_db_path = opened_store
+        .as_ref()
+        .and_then(|st| st.path().map(PathBuf::from))
+        .unwrap_or_else(|| state_file.clone());
+    let snap = opened_store
         .map(|st| st.snapshot_dashboard())
         .unwrap_or_default();
 
@@ -145,7 +150,7 @@ async fn run_cli_status(env_file: Option<PathBuf>, cfg: Option<Config>) -> ExitC
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(not found)".to_owned())
     );
-    println!("  state file   : {}", state_file.display());
+    println!("  state db     : {}", effective_db_path.display());
     if let Some(ref c) = cfg {
         let transport = match c.webhook_addr.as_deref() {
             Some(addr) => {
@@ -170,9 +175,10 @@ async fn run_cli_status(env_file: Option<PathBuf>, cfg: Option<Config>) -> ExitC
         println!("  policy       : (BOT_TOKEN not configured — run `vmbot-rs init`)");
     }
     println!(
-        "  protected    : {} groups, {} trusted members, {} blocked ({} unbanned)",
+        "  protected    : {} groups, {} trusted members, {} custom rules, {} blocked ({} unbanned)",
         snap.groups.len(),
         snap.total_trusted_members,
+        snap.total_custom_rules,
         snap.total_blocked,
         snap.total_unbanned
     );
@@ -236,9 +242,9 @@ async fn run_daemon(cfg: Config) -> ExitCode {
                             warn!(error = %e, "flush before SIGHUP reload failed");
                         }
                         match hup_store.reload_from_disk() {
-                            Ok(true) => info!("reloaded state.json on SIGHUP"),
+                            Ok(true) => info!("reloaded sqlite state db on SIGHUP"),
                             Ok(false) => {}
-                            Err(e) => warn!(error = %e, "reload state.json on SIGHUP failed"),
+                            Err(e) => warn!(error = %e, "reload sqlite state db on SIGHUP failed"),
                         }
                     }
                 }
@@ -260,6 +266,9 @@ async fn run_daemon(cfg: Config) -> ExitCode {
                         && let Err(err) = flush_store.flush().await
                     {
                         warn!(error = %err, "periodic state flush failed");
+                    }
+                    if let Err(err) = flush_store.sync_if_external_change() {
+                        warn!(error = %err, "periodic sqlite external sync failed");
                     }
                 }
             }
